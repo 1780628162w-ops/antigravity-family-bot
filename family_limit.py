@@ -96,7 +96,7 @@ are written there. The bot checks these lines, changes the plan and writes the r
 is done, and don't send the owner to a command. Without such a wish, write no SET line. The plan now: {plan}]"""
 OTHERS_RULE = """[These are all the numbers you have here, and {name} is the only person in them. The plan also has other people, who \
 are called: {others}. You can't see what they have used, or if they have a counter and if it works. If {name} asks about one of \
-them, say that only the owner can see that, with /usage, and don't answer with {name}'s own numbers or counter.]"""
+them, say that only the owner of the plan can see that, and don't answer with {name}'s own numbers or counter.]"""
 PROBLEMS = {  # What a counter finds when it checks itself.
     "missed": "Antigravity doesn't run the counter there. The use is still counted, but up to an hour late, and pausing doesn't work. "
               "Restarting Antigravity on that computer can help.",
@@ -383,7 +383,9 @@ def split(readings, use):
     """
     now, people = time.time(), use.setdefault("people", {})
     for person in people.values():
-        person["requests"] = [request for request in person["requests"] if request[0] > now - 2 * DAY]
+        # Each request gets a number here if an older counter or bot didn't give it one.
+        person["requests"] = [[*request[:4], (request[4:] or [None])[0] or secrets.token_hex(4)]
+                              for request in person["requests"] if request[0] > now - 2 * DAY]
     quotas = use.setdefault("quotas", {})
     for name, left, reset, at in readings:
         quota = quotas.get(name)
@@ -402,11 +404,15 @@ def split(readings, use):
                 person.get("tokens", {}).pop(name, None)
         if left < quota["low"]:
             quota["drops"].append([*sorted([quota["at"], at]), quota["low"] - left])
-            quota["low"] = left
-        elif left > quota["low"] == quota["start"]:
-            quota.update(start=left, low=left)  # The first reading was in a short drop.
-        elif left > quota["low"] + 0.02:
-            quota["low"] = left  # Google gave some back. After a smaller rise, only what goes below the old low is new use.
+        elif quota["low"] == quota["start"]:
+            quota["start"] = left  # The first reading was in a short drop.
+        else:
+            # Google takes a little too much at first and gives some back later, so the newest use was less than it looked.
+            back = left - quota["low"]
+            for drop in reversed(quota["drops"]):
+                drop[2], back = max(0, drop[2] - back), max(0, back - drop[2])
+            quota["drops"] = [drop for drop in quota["drops"] if drop[2]]
+        quota["low"] = left
         quota.update(left=left, reset=reset, at=at)
     for name, quota in quotas.items():
         final = quota.setdefault("final", {
@@ -434,9 +440,8 @@ def charge(sums, drop, name, since, use):
     if part <= ROUNDING:
         first = min(first, sums["until"] + 1)  # It can also hold the small use since the drop before it.
     first = max(first, since - 60)  # The counters round up to whole minutes.
-    rows = [(number or f"{code} {when:.0f} {model}", code, model, size, when > sums["until"])
-            for code, person in use["people"].items() for when, quota, model, size, number in person["requests"]
-            if quota == name and first <= when <= end]
+    rows = [(number, code, model, size, when > sums["until"]) for code, person in use["people"].items()
+            for when, quota, model, size, number in person["requests"] if quota == name and first <= when <= end]
     forgotten = begin < use.get("deaf", 0) < end
     if not rows or forgotten:
         if forgotten or end <= time.time() - UNKNOWN:
@@ -445,14 +450,14 @@ def charge(sums, drop, name, since, use):
         return
     costs = [token_cost(sums["costs"], model) * size for _, _, model, size, _ in rows]
     # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
-    taken = [sums.get("taken", {}).get(key, 0) for key, *_ in rows]
+    taken = [sums.get("taken", {}).get(number, 0) for number, *_ in rows]
     scale = (sum(taken) + part) / sum(costs)
     left = [max(0, cost * scale - before) for cost, before in zip(costs, taken)]
     sums["taken"] = {}
-    for (key, code, *_), open_cost, before in zip(rows, left, taken):
+    for (number, code, *_), open_cost, before in zip(rows, left, taken):
         share = part * open_cost / sum(left)
         sums["used"][code] = sums["used"].get(code, 0) + share
-        sums["taken"][key] = before + share
+        sums["taken"][number] = before + share
     if len({(code, model) for _, code, model, *_ in rows}) == 1:
         # One person worked with only one model, so this is what it really costs.
         model = rows[0][2]
@@ -1257,7 +1262,9 @@ def keep_asking():
                 prompt += f"\n\n{OTHERS_RULE.format(name=own, others=others or 'nobody yet')}"
             if not asked:
                 prompt += f"\n\n{GROUP_RULE}"
-            language = "Chinese" if re.search("[\u4e00-\u9fff]", text) else "the language of the message"
+            # The chat before it can be in another language, and a name in Chinese doesn't make the message Chinese.
+            chinese = set(re.findall("[\u4e00-\u9fff]", text)) - set("".join(person["name"] for person in people))
+            language = "Chinese" if chinese else "the language of the message above, which is not Chinese"
             reply = agent_reply(str(chat["id"]), title, hidden, f"{prompt}\n\n[Write your answer in {language}.]")
             last_problem = None
             if owner:

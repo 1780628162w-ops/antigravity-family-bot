@@ -552,7 +552,12 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(percent(), 40)
         self.answers(0)
 
-        # A report that comes even later corrects the last day. Here, two thirds of that drop were Kim's.
+        # A report that comes even later corrects the last day, also what an older bot has saved. Here, two thirds of that
+        # drop were Kim's.
+        def older(state):
+            for person in state["people"].values():
+                person["requests"] = [request[:4] for request in person["requests"]]
+        self.state(older)
         self.add("Kim", 2, 2)
         self.use(2, 2, minutes_ago=85)
         self.check()
@@ -582,21 +587,23 @@ class FamilyLimitTest(unittest.TestCase):
         self.say(OWNER, "/usage")
         self.assertIn("\n- Unknown, used without a counter: 1.2 Pros\n", self.answers(1)[0][1])
 
-        # Google's number can drop for a few minutes and come back, or the other way round. That is nobody's use.
+        # Google's number can drop for a few minutes and come back. That is nobody's use.
         self.later(1000)
         self.check()
-        for jump, readings in ((0.44, 4), (0.45, 1), (0.44, 3), (0.45, 5), (0.46, 1), (0.45, 5)):
+        for jump, readings in ((0.44, 4), (0.45, 1), (0.44, 3), (0.45, 5)):
             self.use(1, 1)
             self.check(jump, 1, times=readings)
             self.later(180)
         self.settle()
         self.assertEqual(percent(), 25)
 
-        # When Google gives some back, use after that counts.
+        # What Google gives back comes off the newest use, so all shares together are always what is really used.
         self.later(1000)
-        self.check(0.48, 1)
+        self.check(0.47, 1)
+        self.say(OWNER, "/usage")
+        self.assertIn("\n- Unknown, used without a counter: 0.4 Pros\n", self.answers(1)[0][1])
         self.use(1, 1)
-        self.settle(0.465, 1)
+        self.settle(0.455, 1)
         self.assertEqual([chat for chat, _ in self.answers(2)], [OWNER, 1])
         self.assertEqual(percent(), 55)
 
@@ -616,7 +623,7 @@ class FamilyLimitTest(unittest.TestCase):
         plan, week = self.answers(2)
         self.assertEqual((plan[0], "Gemini: 2% used" in plan[1]), (OWNER, True))
         # The bot was off in the last hour of the week, so the total comes late.
-        self.assertRegex(week[1], r"^Weekly check for Gemini\n.*\nI started counting when 50% was left[^$]*Unknown: 3% of the plan")
+        self.assertRegex(week[1], r"^Weekly check for Gemini\n.*\nI started counting when 50% was left[^$]*Unknown: 1% of the plan")
         self.assertEqual(percent(), 20)
         self.report(1, [60, "gemini-old", 1, 10000, 0, 0], [0, "gemini-4-pro", 1, 10000, 0, 0])  # A computer was offline since last week.
         self.check()
@@ -955,6 +962,10 @@ class FamilyLimitTest(unittest.TestCase):
         write(GROUP, "ben 1 more please", "SET ben = 3", 1, OWNER)
         self.assertEqual(plan()[-1], "- ben: 3")
         write(GROUP, "给 ben 两个 Pro", "SET ben = 2", 1, OWNER)
+        self.assertIn("Write your answer in Chinese.", (self.home / "question.txt").read_text())
+        write(OWNER, "add 小明 1", "SET 小明 = 1", 2)
+        write(OWNER, "remove 小明", "SET 小明 = 0", 1)
+        self.assertIn("which is not Chinese.", (self.home / "question.txt").read_text(), "only the name is Chinese")
         self.assertEqual(plan()[-1], "- ben: 2")
         self.assertIn("I changed nothing", write(OWNER, "all done?", "SET Lee = 2", 1)[0][1], "the agent repeats an old wish")
         # A question changes nothing, and neither does a name that is only a part of another word.
