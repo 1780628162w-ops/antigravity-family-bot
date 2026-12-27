@@ -1,0 +1,453 @@
+// Counts your Antigravity use, so the family bot can show your own share, and
+// pauses Antigravity when your share is used up.
+//
+// It reads the token numbers that Antigravity writes in its own chat files. It
+// sends only the model's name, the time and those numbers. What you write never
+// leaves your computer.
+//
+// Once an hour it checks itself: did Antigravity work on this computer, and was
+// that counted? It updates itself, but only with a version that the owner of
+// the plan has released and that the family's computer has signed.
+//
+// The family bot sends you this file with the one line that sets it up. Add
+// the word "remove" after its last $f to take it off again.
+
+const CONFIG = {}; // The family bot fills this in for each person.
+
+const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
+const zlib = require('zlib'), { pathToFileURL } = require('url');
+const { spawn, spawnSync } = require('child_process');
+
+const DIR = path.join(os.homedir(), '.family-counter');
+const file = (name) => path.join(DIR, name);
+const GEMINI = path.join(os.homedir(), '.gemini');
+const HOOKS = path.join(GEMINI, 'config', 'hooks.json');
+const TASK = 'family-counter'; // The hourly check, in the computer's own list of tasks.
+const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist');
+const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
+const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 180000);
+const SLOW_MS = 600000; // The relay takes 250 messages a day from one home, so a busy day gets slower.
+const CHECK_MS = 5400000; // The computer runs the check every hour. If that fails, the next request does it after this time.
+const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted.
+const ENOUGH = 3; // Requests of a chat without a count before that is called a problem. One can be a canceled request.
+const ROWS = 40; // The relay takes up to 4096 letters in a message.
+
+const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+const parse = (text) => { try { return JSON.parse(text); } catch { return null; } };
+const changed = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
+const list = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const SYSTEM = { darwin: 'Mac', win32: 'Windows' }[process.platform] || 'Linux';
+const kind = (model) => (/gemini/i.test(model) ? 'gemini' : 'other');
+
+// ------------------------------------------------------------ In Antigravity
+
+// Antigravity describes the request on standard input, and may keep that open.
+const input = () => new Promise((done) => {
+  let text = '';
+  process.stdin.on('data', (part) => { text += part; if (parse(text)) done(parse(text)); });
+  process.stdin.on('end', () => done({}));
+  setTimeout(() => done({}), 2000);
+});
+
+// Runs before and after each model request, and when the work ends.
+async function hook() {
+  let reply = {};
+  try {
+    if (Date.now() - changed(file('checked')) > CHECK_MS) background('check');
+  } catch {}
+  try {
+    const event = await input();
+    const model = event.modelName || 'gemini';
+    if (count(event, model)) {
+      background('send'); // Antigravity never waits for the internet.
+    }
+    // Work that is already running may finish, with its helpers.
+    const helper = event.rootConversationId && event.rootConversationId !== event.conversationId;
+    if (event.hookEventName === 'PreInvocation' && !event.invocationNum && !helper && paused(model)) {
+      await getPause(5000).catch(() => {}); // The owner may have given more Pros.
+      if (paused(model)) {
+        reply = { injectSteps: [{ errorMessage: { userMessage: paused(model) } }], terminationBehavior: 'terminate' };
+      }
+    }
+  } catch {
+    // If anything goes wrong, let Antigravity carry on as normal.
+  }
+  process.stdout.write(JSON.stringify(reply), () => process.exit());
+}
+
+const background = (task) => spawn(process.execPath, [__filename, task], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+
+// How far the file of a chat was read, and how many requests were counted with and without tokens.
+const place = (id) => file('chat-' + String(id || 'none').replace(/[^\w-]/g, ''));
+const counts = (id) => ({ end: 0, counted: 0, blank: 0, ...parse(read(place(id))) });
+
+// Saves the numbers of new requests as [time, model, input, cached, output].
+function count(event, model) {
+  const chat = event.transcriptPath || '', known = counts(event.conversationId);
+  const since = Number(read(file('since')));
+  let text = Buffer.alloc(0);
+  try { text = fs.readFileSync(chat); } catch {}
+  const start = known.end > text.length ? 0 : known.end;
+  if (text.length) known.end = text.lastIndexOf('\n') + 1;
+  const rows = text.subarray(start, Math.max(start, known.end)).toString().split('\n')
+    .map((line) => (line.includes('"input_tokens"') ? parse(line) : null))
+    .filter((row) => row && (Date.parse(row.created_at) || Date.now()) >= since)
+    .map((row) => [Date.parse(row.created_at) || Date.now(), String(row.model || model), row.input_tokens || 0,
+      row.cache_read_tokens || 0, row.output_tokens || 0]);
+  known.counted += rows.length;
+  // Without numbers in the file, count the request itself.
+  if (event.hookEventName === 'PostInvocation' && !text.includes('"input_tokens"')) {
+    rows.push([Date.now(), model, 0, 0, 0]);
+    known.blank++;
+  }
+  fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
+  if (rows.length) fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
+  return rows.length;
+}
+
+// Why these models are paused for this person, or nothing.
+function paused(model) {
+  const pause = (parse(read(file('pause.json'))) || {})[kind(model)];
+  return pause && Date.now() < pause.until * 1000 ? pause.text : '';
+}
+
+// ------------------------------------------------------------ In the background
+
+async function ask(url, options, ms) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+  if (!response.ok) throw new Error('error ' + response.status);
+  return response.text();
+}
+
+const send = (rows) => ask(CONFIG.url, {
+  method: 'POST',
+  body: JSON.stringify({
+    ...parse(about()), use: rows.map(([minute, ...rest]) => [Math.ceil(Date.now() / 60000 - minute), ...rest]),
+  }),
+}, 30000);
+
+// The messages that wait on the relay, oldest first.
+const receive = async (url, ms) => (await ask(url + '/json?poll=1&since=12h', {}, ms)).split('\n').map(parse)
+  .filter((line) => line && line.event === 'message').map((line) => line.message);
+
+async function getPause(ms) {
+  const last = (await receive(CONFIG.url + '-pause', ms)).pop();
+  if (parse(last)) fs.writeFileSync(file('pause.json'), last);
+}
+
+// ------------------------------------------------------------ Every hour
+
+// Every chat on this computer, with its database and with the file that has the tokens.
+function chats() {
+  const roots = list(GEMINI).filter((dir) => /^antigravity[\w-]*$/.test(dir.name)); // Not a copy like "antigravity.backup".
+  return roots.flatMap(({ name: root }) => list(path.join(GEMINI, root, 'conversations')).filter((f) => f.name.endsWith('.db'))
+    .map((f) => {
+      const id = f.name.slice(0, -3), db = path.join(GEMINI, root, 'conversations', f.name);
+      return { root, id, db, at: Math.max(changed(db), changed(db + '-wal')), folder: path.join(GEMINI, root, 'brain', id) };
+    }));
+}
+
+function transcript(folder, depth = 0) {
+  const here = path.join(folder, 'transcript_full.jsonl');
+  if (changed(here)) return here;
+  if (depth < 4) {
+    for (const dir of list(folder).filter((f) => f.isDirectory())) {
+      const found = transcript(path.join(folder, dir.name), depth + 1);
+      if (found) return found;
+    }
+  }
+  return '';
+}
+
+// How many requests Antigravity itself has written down for a chat. Reads only their number.
+function requests(db) {
+  // While Antigravity works on a chat, its newest part is in a second file. Without that, open the
+  // chat as one that nobody changes, because SQLite would make that file and the chat would look new.
+  const now = changed(db + '-wal') ? db : pathToFileURL(db).href + '?immutable=1';
+  try {
+    const base = new (require('node:sqlite').DatabaseSync)(now, { readOnly: true });
+    try {
+      return base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n;
+    } finally {
+      base.close();
+    }
+  } catch {
+    return null; // This version of Antigravity or Node.js can't tell.
+  }
+}
+
+// What can be wrong, the worst first: work was not counted at all, it was counted without tokens, or
+// Antigravity did not run the counter, so that only the check counted it.
+const PROBLEMS = ['broken', 'tokens', 'missed'];
+
+// The app and the "agy" command have their own folders, and one can work while the other doesn't.
+const state = () => {
+  const states = Object.values(parse(read(file('states.json'))) || {});
+  return PROBLEMS.find((problem) => states.includes(problem)) || 'ok';
+};
+
+// Compares what Antigravity did in each chat since the last check with what was counted, and counts what was missed.
+function compare() {
+  const seen = parse(read(file('chats.json'))) || {}, states = parse(read(file('states.json'))) || {};
+  const since = Number(read(file('since')));
+  let late = 0;
+  chats().filter((chat) => chat.at > since && Date.now() - chat.at > IDLE_MS && chat.at !== (seen[chat.id] || {}).at)
+    .sort((a, b) => a.at - b.at)
+    .forEach(({ root, id, db, at, folder }) => {
+      const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id] };
+      const { counted, blank } = counts(id);
+      const now = count({ conversationId: id, transcriptPath: transcript(folder) }, 'unknown');
+      late += now;
+      const work = {
+        counted: counted - before.counted, blank: blank - before.blank, late: before.late + now,
+        made: (requests(db) ?? before.made) - before.made,
+      };
+      const result = work.counted > 0 ? 'ok' : work.late >= ENOUGH ? 'missed' : work.blank >= ENOUGH ? 'tokens'
+        : work.made - work.late - work.blank >= ENOUGH ? 'broken' : null;
+      // Without enough work to judge, the next check looks at all of it again.
+      seen[id] = result ? { at, made: before.made + work.made, counted: counted + now, blank, late: 0 }
+        : { ...before, at, counted: before.counted + now, late: work.late };
+      if (result) states[root] = result; // The newest chat decides.
+    });
+  fs.writeFileSync(file('chats.json'), JSON.stringify(seen));
+  fs.writeFileSync(file('states.json'), JSON.stringify(states));
+  return late;
+}
+
+async function check() {
+  fs.writeFileSync(file('checked'), '');
+  if (await update().catch(() => {})) return; // First, because an update can repair whatever is wrong below.
+  const late = compare();
+  if (late || read(file('reported')) !== about()) await sendWaiting(true);
+}
+
+// What the owner of the plan should know about this counter.
+const about = () => JSON.stringify({ computer: read(file('computer')), system: SYSTEM, version: CONFIG.version, state: state() });
+
+// ------------------------------------------------------------ Updates
+
+// Takes the newest version that the family's computer has signed, if it is newer than this one and works.
+async function update() {
+  const found = {};
+  (await receive(CONFIG.updates, 30000)).map(parse).filter((piece) => piece && piece.version > CONFIG.version && piece.of <= 20)
+    .forEach((piece) => { (found[piece.version] = found[piece.version] || Array(piece.of).fill(''))[piece.part] = piece.data; });
+  const next = file('next.js');
+  for (const version of Object.keys(found).map(Number).sort((a, b) => b - a)) {
+    if (read(file('failed')) === String(version)) return;
+    let release = null;
+    try {
+      release = parse(zlib.gunzipSync(Buffer.from(found[version].join(''), 'base64'), { maxOutputLength: 1e6 }).toString());
+    } catch {}
+    if (!release || !signed(version, release)) continue;
+    const config = 'const CONFIG = ' + JSON.stringify({ ...CONFIG, version }) + ';';
+    fs.writeFileSync(next, release.program.replace('const CONFIG = {};', () => config));
+    if (works(next)) {
+      fs.copyFileSync(__filename, file('previous.js'));
+      fs.renameSync(next, __filename);
+      background('updated');
+      return true;
+    }
+    fs.writeFileSync(file('failed'), String(version));
+    fs.unlinkSync(next);
+    return;
+  }
+}
+
+// The new version starts its work here. It can change how it runs, which may stop the check that installed it.
+async function updated() {
+  fs.rmSync(file('states.json'), { force: true }); // It may have repaired the problem.
+  register();
+  await check();
+}
+
+const signed = (version, { program, signature }) =>
+  crypto.verify('sha256', Buffer.from(version + '\n' + program), CONFIG.key, Buffer.from(signature, 'base64'));
+
+// Tries a new version before it replaces this one: a made-up request in an empty home folder, and the connection.
+function works(program) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'family-counter-'));
+  const run = (task, env, text) => spawnSync(process.execPath, [program, task],
+    { env: { ...process.env, ...env }, input: text, timeout: 60000, encoding: 'utf8', windowsHide: true }).stdout;
+  try {
+    fs.mkdirSync(path.join(home, '.family-counter'));
+    fs.writeFileSync(path.join(home, '.family-counter', 'checked'), '');
+    const event = JSON.stringify({ hookEventName: 'PreInvocation', modelName: 'gemini', invocationNum: 0 });
+    return run('hook', { HOME: home, USERPROFILE: home }, event) === '{}' && /^works/.test(run('test', {}, ''));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+// The old version runs this in a new one. It must be able to look for the next update, and to check itself.
+async function test() {
+  await receive(CONFIG.updates, 30000);
+  chats().slice(0, 1).forEach(({ db, folder }) => [requests(db), transcript(folder)]);
+  console.log('works');
+}
+
+// ------------------------------------------------------------ Sending
+
+// Adds up the waiting requests of each minute and model as [minute, model, requests, input, cached, output].
+function addUp() {
+  if (!read(file('waiting.txt'))) return;
+  fs.renameSync(file('waiting.txt'), file('moving.txt'));
+  const sums = {};
+  read(file('moving.txt')).split('\n').map(parse).filter(Boolean).forEach(([time, model, ...tokens]) => {
+    const minute = Math.floor(time / 60000);
+    const sum = (sums[minute + model] = sums[minute + model] || [minute, model.slice(0, 40), 0, 0, 0, 0]);
+    sum[2]++;
+    tokens.forEach((number, i) => { sum[i + 3] += number; });
+  });
+  fs.appendFileSync(file('sending.txt'), Object.values(sums).map((sum) => JSON.stringify(sum) + '\n').join(''));
+  fs.unlinkSync(file('moving.txt'));
+}
+
+// Waits a little, then sends all the use of that time in one go.
+async function sendWaiting(news) {
+  const lock = file('send.lock');
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock);
+  } catch {}
+  try {
+    fs.closeSync(fs.openSync(lock, 'wx'));
+  } catch {
+    return; // Another one is already waiting.
+  }
+  try {
+    do {
+      const today = new Date().toISOString().slice(0, 10);
+      const [day, sent] = read(file('sent')).split(' ');
+      const already = day === today ? Number(sent) : 0;
+      await getPause(30000).catch(() => {});
+      await wait(already < 120 ? BATCH_MS : SLOW_MS);
+      fs.utimesSync(lock, new Date(), new Date());
+      addUp();
+      const rows = read(file('sending.txt')).split('\n').filter(Boolean);
+      if (!rows.length && news !== true) return;
+      const now = about();
+      await send(rows.slice(0, ROWS).map(parse));
+      fs.writeFileSync(file('reported'), now);
+      fs.writeFileSync(file('sending.txt'), rows.slice(ROWS).map((row) => row + '\n').join(''));
+      fs.writeFileSync(file('sent'), today + ' ' + (already + 1));
+    } while (read(file('waiting.txt')) || read(file('sending.txt')));
+  } catch {
+    // Not sent. The numbers stay in sending.txt and go with the next request.
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+
+// ------------------------------------------------------------ Setup
+
+function readHooks() {
+  const text = read(HOOKS).trim();
+  const hooks = text ? parse(text) : {};
+  if (hooks) return hooks;
+  console.error('Nothing was changed. Fix the JSON in ' + HOOKS + ' and try again.');
+  process.exit(1);
+}
+
+// Files that Antigravity or the computer may be using are written only when they change.
+function write(f, text) {
+  if (read(f) === text) return false;
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, text);
+  return true;
+}
+
+// Makes Antigravity run the counter, and the computer the check.
+function register() {
+  const hooks = readHooks(), counter = file('family-counter.js');
+  const run = [{ type: 'command', command: command(counter), timeout: 15 }];
+  hooks['family-counter'] = Object.fromEntries(EVENTS.map((event) => [event, run]));
+  write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
+  const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  if (process.platform === 'darwin') {
+    const xml = (text) => '<string>' + escape(text) + '</string>';
+    if (write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
+      + '\n<key>ProgramArguments</key><array>' + [process.execPath, counter, 'check'].map(xml).join('') + '</array>\n'
+      + '<key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key>' + xml('1') + '</dict>\n'
+      + '<key>StartInterval</key><integer>3600</integer>\n</dict></plist>\n')) {
+      stopTask();
+      // The old one can take a moment to stop.
+      spawnSync('sh', ['-c', 'for i in 1 2 3 4 5; do launchctl bootstrap gui/$(id -u) "$0" && break; sleep 1; done', PLIST]);
+    }
+  } else if (process.platform === 'win32') {
+    // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
+    const minute = String(parseInt(read(file('computer')), 16) % 60).padStart(2, '0');
+    const task = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+      + '<Triggers><TimeTrigger><Repetition><Interval>PT1H</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
+      + ':00</StartBoundary></TimeTrigger></Triggers><Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
+      + '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable></Settings>'
+      + '<Actions><Exec><Command>conhost.exe</Command><Arguments>'
+      + escape('--headless cmd /c ""' + file('run.cmd') + '" check"') + '</Arguments></Exec></Actions></Task>';
+    if (read(file('task')) !== task) {
+      fs.writeFileSync(file('task.xml'), '\ufeff' + task, 'utf16le');
+      const made = spawnSync('schtasks', ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
+      if (made.status === 0) fs.writeFileSync(file('task'), task);
+    }
+  }
+}
+
+function stopTask() {
+  if (process.platform === 'darwin') spawnSync('launchctl', ['bootout', 'gui/' + process.getuid() + '/' + TASK]);
+  if (process.platform === 'win32') spawnSync('schtasks', ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
+}
+
+// Antigravity runs this. It has its own Node.js inside, so nobody has to install that.
+function command(counter) {
+  const inside = process.versions.electron || process.env.ELECTRON_RUN_AS_NODE;
+  if (process.platform === 'win32') {
+    const run = file('run.cmd'), apps = process.env.LOCALAPPDATA;
+    // This file can't hold the letters of every user name.
+    const program = apps && process.execPath.startsWith(apps) ? '%LOCALAPPDATA%' + process.execPath.slice(apps.length) : process.execPath;
+    write(run, '@echo off\r\n' + (inside ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : '')
+      + '"' + program + '" "%~dp0family-counter.js" %*\r\n');
+    return (run.includes(' ') ? '"' + run + '"' : run) + ' hook';
+  }
+  // The path from PATH stays the same when Node.js is updated. The real one may not.
+  const real = (f) => { try { return fs.realpathSync(f); } catch { return ''; } };
+  const found = (process.env.PATH || '').split(':').map((dir) => path.join(dir, 'node'))
+    .find((node) => real(node) === real(process.execPath));
+  return (inside ? 'ELECTRON_RUN_AS_NODE=1 ' : '') + '"' + (found || process.execPath) + '" "' + counter + '" hook';
+}
+
+async function setUp() {
+  if (!CONFIG.url) return console.error('Use the file that the family bot sent you.');
+  readHooks();
+  try {
+    await send([]);
+  } catch (err) {
+    console.error('Nothing was changed, because the counter could not connect: ' + err.message);
+    process.exitCode = 1;
+    return;
+  }
+  fs.mkdirSync(DIR, { recursive: true });
+  if (fs.existsSync(HOOKS)) fs.copyFileSync(HOOKS, HOOKS + '.backup');
+  const counter = file('family-counter.js');
+  if (path.resolve(__filename) !== path.resolve(counter)) fs.copyFileSync(__filename, counter);
+  if (!read(file('computer'))) fs.writeFileSync(file('computer'), crypto.randomBytes(4).toString('hex'));
+  // Only work from now on counts.
+  fs.writeFileSync(file('since'), String(Date.now()));
+  fs.writeFileSync(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, at }) =>
+    [id, { at, made: requests(db) || 0, counted: counts(id).counted, blank: counts(id).blank }]))));
+  fs.writeFileSync(file('checked'), '');
+  [file('states.json'), file('task'), PLIST].forEach((f) => fs.rmSync(f, { force: true })); // Makes the check again.
+  register();
+  console.log('Done. Restart Antigravity, and the family bot shows your share from now on.');
+}
+
+function remove() {
+  const hooks = readHooks();
+  if (hooks['family-counter']) {
+    delete hooks['family-counter'];
+    fs.writeFileSync(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
+  }
+  stopTask();
+  fs.rmSync(PLIST, { force: true });
+  fs.rmSync(DIR, { recursive: true, force: true });
+  console.log('Removed. Restart Antigravity.');
+}
+
+({ hook, send: sendWaiting, check, test, updated, remove }[process.argv[2]] || setUp)();
