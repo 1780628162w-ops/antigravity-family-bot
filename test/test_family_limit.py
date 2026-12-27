@@ -202,8 +202,7 @@ class FamilyLimitTest(unittest.TestCase):
                 quota["at"] -= seconds
                 quota["since"] -= seconds
                 quota["drops"] = [[begin - seconds, end - seconds, drop] for begin, end, drop in quota["drops"]]
-                if "learned" in quota:
-                    quota["learned"] -= seconds
+                quota["final"]["until"] -= seconds
             for readings in state["recent"].values():
                 for reading in readings:
                     reading[0] -= seconds
@@ -289,7 +288,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.say(66, "/add Me 20")
         self.say(66, "hello")
         self.say(OWNER, "/start")
-        self.assertRegex(self.answers(1)[0][1], r"^Our Antigravity family plan\nGemini: 0% used, 100% left[^$]*0 of 20 Pros given out")
+        self.assertRegex(self.answers(1)[0][1], r"^Our Antigravity family plan\n\nGemini: 0% used, 100% left[^$]*0 of 20 Pros given out")
         link = self.add("Sam", "2pro", 1)
         self.say(66, "/start " + link)  # A used link does nothing.
         self.add("小明 Li", "1", 2)
@@ -401,7 +400,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         self.check(times=1)
         self.assertRegex((self.home / "family-usage.md").read_text(),
-                         r"^Written by the family bot at .*\n\n[^$]*Gemini: 0% used[^$]*\nSam \(2 Pros\)\n[^$]*2 of 20 Pros given out")
+                         r"^Written by the family bot at .*\n\n[^$]*Gemini: 0% used.*\n- Sam: 0 of 2 Pros \(0%\), no counter yet\n[^$]*2 of 20 Pros given out")
 
         # Someone who has joined can't use up another person's link.
         link = re.search(r"start=(\S+)", ask("/add Lee 1")).group(1)
@@ -448,7 +447,7 @@ class FamilyLimitTest(unittest.TestCase):
         # New people get a link, and those who have joined keep their place.
         write("- **Sam:** 3 Pros\n* 小明\uff1a1\n")
         text = self.answers(1)[0][1]
-        self.assertRegex(text, r"^The plan file has changed\.[^$]*Sam \(3 Pros\)[^$]*小明 \(1 Pro\)[^$]*4 of 20 Pros given out")
+        self.assertRegex(text, r"^The plan file has changed\.[^$]*- Sam: 0 of 3 Pros[^$]*- 小明: 0 of 1 Pro [^$]*4 of 20 Pros given out")
         link = re.search(r"start=(\S+)", text)[1]
         self.say(1, "/start " + link)
         self.answers(3)
@@ -522,7 +521,25 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(percent(), 40)
         self.answers(0)
 
-        # After that, use that no counter reports is Unknown. Nobody is charged or asked.
+        # A report that comes even later corrects the last day. Here, two thirds of that drop were Kim's.
+        self.add("Kim", 2, 2)
+        self.use(2, 2, minutes_ago=85)
+        self.check()
+        self.assertEqual(percent(), 26)
+        self.web.sent.clear()
+
+        # A report counts once, also if the counter sends it again. Someone who is taken out still pays for their use.
+        self.report(2, [85, "gemini-4-pro", 1, 10000, 0, 0, "abcd"])
+        self.report(2, [86, "gemini-4-pro", 1, 10000, 0, 0, "abcd"])
+        self.check()
+        self.assertEqual(percent(), 25)
+        self.say(OWNER, "/remove Kim")
+        self.check()
+        self.say(OWNER, "/usage")
+        self.assertIn("\n- Taken out of the plan: 0.3 Pros\n", self.answers(2)[1][1])
+        self.assertEqual(percent(), 25)
+
+        # After 2 hours, use that no counter reports is Unknown. Nobody is charged or asked.
         self.later(1000)
         self.check()
         self.settle(0.45, 1)
@@ -530,9 +547,9 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertNotIn("Unknown", self.answers(1)[0][1])
         self.later(7000)
         self.check()
-        self.assertEqual(percent(), 40)
+        self.assertEqual(percent(), 25)
         self.say(OWNER, "/usage")
-        self.assertIn("\nUnknown: 3% of Gemini was used without a counter\n", self.answers(1)[0][1])
+        self.assertIn("\n- Unknown, used without a counter: 1.2 Pros\n", self.answers(1)[0][1])
 
         # Google's number can drop for a few minutes and come back, or the other way round. That is nobody's use.
         self.later(1000)
@@ -542,7 +559,7 @@ class FamilyLimitTest(unittest.TestCase):
             self.check(jump, 1, times=readings)
             self.later(180)
         self.settle()
-        self.assertEqual(percent(), 40)
+        self.assertEqual(percent(), 25)
 
         # When Google gives some back, use after that counts.
         self.later(1000)
@@ -550,7 +567,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.use(1, 1)
         self.settle(0.465, 1)
         self.assertEqual([chat for chat, _ in self.answers(2)], [OWNER, 1])
-        self.assertEqual(percent(), 70)
+        self.assertEqual(percent(), 55)
 
         # A broken report changes nothing.
         for report in ("[]", "hi", '{"use": 5}', '{"use": [[0, "gemini", 1, Infinity, 1, 1]]}',
@@ -588,7 +605,7 @@ class FamilyLimitTest(unittest.TestCase):
             return [line.split(", last")[0].split(" since")[0] for line in self.answers(1)[0][1].splitlines() if "ounter" in line]
 
         # The owner hears once about a problem, and never only because a counter is quiet.
-        self.assertEqual(lines(), ["Sam has not set up the counter yet", "Kim has not set up the counter yet"])
+        self.assertEqual(lines(), ["- Sam: 0 of 5 Pros (0%), no counter yet", "- Kim: 0 of 5 Pros (0%), no counter yet"] * 2)
         self.report(1, [0, "gemini-4-pro", 1, 10, 0, 5], **mac, state="ok")
         self.report(1, **pc, state="ok")
         self.assertEqual(news(), [])
@@ -602,8 +619,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(news(), ["Sam's counter (Windows) has a problem"])
         self.report(1, **pc, state="broken")
         self.assertEqual(news(), [])
-        self.assertEqual(lines(), ["Sam's counter (Mac): works", "Sam's counter (Windows): has a problem",
-                                   "Kim has not set up the counter yet"])
+        self.assertEqual(lines()[-2:], ["Sam's counter (Mac): works", "Sam's counter (Windows): has a problem"])
         self.report(1, **pc, state="tokens")
         self.assertEqual(news(), ["Sam's counter (Windows) has a problem"], "another problem is news")
         self.report(1, **pc, state="ok")
@@ -660,7 +676,7 @@ class FamilyLimitTest(unittest.TestCase):
                 self.report(chat, row)
             left -= drop
             self.settle(left, 1)
-            self.later(2000)
+            self.later(90000)  # After a day, a drop is final.
             self.check()
             self.web.sent.clear()
             return [now - then for now, then in zip(usage(), before)]
@@ -681,7 +697,7 @@ class FamilyLimitTest(unittest.TestCase):
         # Everyone's tokens of the week are kept for each model. An hour before the reset, the owner gets the total once.
         self.say(OWNER, "/usage")
         line = f"{light}: 7 requests, 40,000 new, 100,000 cached and 10,000 output tokens"
-        self.assertIn("\nSam (5 Pros)\n", self.answers(1)[0][1])
+        self.assertIn("\n- Sam: 1.6 of 5 Pros (31%)\n- Kim: 1.8 of 5 Pros (36%)\n", self.answers(1)[0][1])
         self.end_week(-7200)
         self.check()
         self.answers(0)
@@ -788,7 +804,7 @@ class FamilyLimitTest(unittest.TestCase):
         hermes()
         self.say(OWNER, "how is it going?")
         self.assertEqual(self.answers(1), [(OWNER, "Dinner is at 7.")])
-        self.assertIn("Kim (1 Pro)", asked())
+        self.assertIn("- Kim: 0 of 1 Pro (0%)", asked())
         self.assertNotIn("t.me", asked())
         (self.home / "deleted").touch()
         self.say(OWNER, "and now?")
@@ -926,7 +942,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.answers(1)
         tap(OWNER, "Alex")
         self.answers(3)
-        self.assertIn("Has not joined yet: https://t.me/", write(OWNER, "/usage", "", 1)[0][1])
+        self.assertIn(" has not joined yet: https://t.me/", write(OWNER, "/usage", "", 1)[0][1])
 
     def install_counter(self):
         """Sam's computer, with Antigravity's folders and the counter."""
@@ -982,7 +998,8 @@ class FamilyLimitTest(unittest.TestCase):
             time.sleep(0.05)
         time.sleep(0.5)
         self.assertTrue(all(0 <= row[0] <= 1 for row in rows()), rows())
-        return sorted(row[1:] for row in rows())
+        self.assertEqual(len({row[6] for row in rows()}), len(rows()), "each row has its own number")
+        return sorted(row[1:6] for row in rows())
 
     def test_counter(self):
         self.install_counter()
@@ -1044,6 +1061,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertFalse(plist.exists())
         self.assertEqual(json.loads(self.hooks.read_text()), {"mine": {"Stop": []}})
         self.assertFalse((self.sam / ".family-counter").exists())
+        self.assertEqual([f.name for f in self.hooks.parent.iterdir()], ["hooks.json"], "no copy with the counter in it stays")
 
     def test_counter_checks_itself(self):
         self.install_counter()
@@ -1123,7 +1141,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.closed = False
         self.assertEqual(check(), [("broken", 0)])
         self.assertNotIn("secret", str(self.web.relayed))
-        self.assertEqual({(report["system"], report["version"] > 1, len(report["computer"])) for report in self.reports()[1:]},
+        self.assertEqual({(report["system"], report["version"] > 1, len(report["computer"])) for report in self.reports()},
                          {("Mac" if sys.platform == "darwin" else "Linux", True, 8)})
         self.check()
         self.assertRegex(self.answers(1)[0][1], r"^Sam's counter \(\w+\) has a problem since .*\. Antigravity worked there, but")

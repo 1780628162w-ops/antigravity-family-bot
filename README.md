@@ -102,10 +102,11 @@ Google reports how much of the weekly quota is left, but not who used it. So the
 - **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time.
 - **One Pro is a twentieth of the plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. In the first week a Pro is smaller, because shares start from what is left at the first reading. After each reset, they start from the full quota.
 - **Shares are 15 to 30 minutes behind.** Google's number often drops by 1% for a few minutes and comes back, so the bot waits until a drop stays. The counters report every 3 minutes, and every 10 minutes after about 6 hours of work in a day, to stay within the relay's daily limit.
+- **A late report corrects the last day.** A computer can be closed or offline for hours, so the bot splits the last 24 hours again at every check.
 - **Use without a counter** gets its own "Unknown" line after about 2 hours and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If someone else is working at that moment, it is counted as theirs.
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
 - **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use shows up as "Unknown". If the counter has a problem, Antigravity carries on as normal.
-- **What people write in Antigravity stays private.** The counter looks in Antigravity's chat files for the token numbers. It sends only the time, the name of the model and the numbers. They travel through [ntfy.sh](https://ntfy.sh), a free public relay, under a long random name.
+- **What people write in Antigravity stays private.** The counter looks in Antigravity's chat files for the token numbers. It sends the time, the name of the model and the numbers. About itself, it sends a random name for the computer, the system, its version and if it works. They travel through [ntfy.sh](https://ntfy.sh), a free public relay, under a long random name.
 
 ## Broken counters and new versions
 

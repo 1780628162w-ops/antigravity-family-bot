@@ -22,6 +22,7 @@ checks it and changes the plan.
 
 import base64
 import calendar
+import copy
 import gzip
 import hashlib
 import html
@@ -91,6 +92,8 @@ OWNER_RULE = """[The owner of the plan wrote this. If they ask you to change who
 for each person who changes: SET name = whole number, or SET name = 0 to take someone out. Use the names of the plan as they \
 are written there. The bot checks these lines, changes the plan and writes the result below your answer, so don't say that it \
 is done, and don't send the owner to a command. Without such a wish, write no SET line. The plan now: {plan}]"""
+OTHERS_RULE = """[These are all the numbers you have here. You can't see what others have used, or if they have a counter and if it works. \
+If someone asks, say that only the owner can see that.]"""
 PROBLEMS = {  # What a counter finds when it checks itself.
     "missed": "Antigravity doesn't run the counter there. The use is still counted, but up to an hour late, and pausing doesn't work. "
               "Restarting Antigravity on that computer can help.",
@@ -224,7 +227,7 @@ def check():
     deliver(bot, use)  # First, so a problem with the shares can't stop it.
     collect(bot, use)
     unsent += week_news(use, bot)  # Before the split starts a new week.
-    split(readings, use, bot["people"])
+    split(readings, use)
     unsent += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
     watch_counters(use, bot)
     deliver(bot, use)
@@ -277,6 +280,9 @@ def collect(bot, use):
             messages = [json.loads(line) for line in response]
     except OFFLINE:
         return  # The next run gets them.
+    if time.time() - use.get("heard", time.time()) > DAY / 2:
+        use["deaf"] = time.time() - DAY / 2  # The relay has forgotten what came before this.
+    use["heard"] = time.time()
     for message in sorted((m for m in messages if m.get("event") == "message"), key=lambda m: m["time"]):
         if message["id"] in last["ids"] or message["topic"] not in bot["people"]:
             continue
@@ -289,11 +295,14 @@ def collect(bot, use):
             report = json.loads(message["message"])
             note_computer(person, report, message["time"])
             for minutes_ago, model, *numbers in report["use"]:
-                model = re.sub(r"[^\w .()-]", "", model)[:40]  # The agent reads this too.
-                count, new, cached, output = (min(10 ** 9, max(0, int(number))) for number in numbers)
+                model = plain(model)
+                count, new, cached, output = (min(10 ** 9, max(0, int(number))) for number in numbers[:4])
+                known = str(numbers[4])[:8] if len(numbers) > 4 else None
+                if known and any(known in request[4:] for request in person["requests"]):
+                    continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
                 quota = "Gemini" if "gemini" in model.lower() else "Claude and GPT"
-                person["requests"].append([message["time"] - 60 * max(0, int(minutes_ago)), quota, model, size])
+                person["requests"].append([message["time"] - 60 * max(0, int(minutes_ago)), quota, model, size, known])
                 week = person.setdefault("tokens", {}).setdefault(quota, {})
                 week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), (count, new, cached, output))]
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
@@ -301,16 +310,21 @@ def collect(bot, use):
     use["last"] = last
 
 
+def plain(name):
+    """The name of a model or a group. Others can choose it and the agent reads it, so it must not look like instructions."""
+    return re.sub(r"[^\w .()-]", "", name)[:40]
+
+
 def note_computer(person, report, when):
     """Remembers what a counter says about itself. Old ones say nothing."""
     computers = person.setdefault("computers", {})
     name = str(report.get("computer", ""))[:8]
     state = report.get("state") if report.get("state") in PROBLEMS else "ok"
-    before = computers.get(name, {"state": "ok"})
+    before = computers.get(name, {})
     computers[name] = {
         "system": report.get("system") if report.get("system") in ("Mac", "Windows", "Linux") else "computer",
         "version": int(report.get("version") or 0), "state": state, "last": when,
-        "since": before["since"] if before["state"] == state and "since" in before else when,
+        "since": before["since"] if before.get("state") == state else when,
         "told": before.get("told", "ok") if state != "ok" else "ok",
     }
     if name:
@@ -319,30 +333,40 @@ def note_computer(person, report, when):
         del computers[old]
 
 
+def computers_of(use, code):
+    """What each of this person's counters last said about itself."""
+    return use.get("people", {}).get(code, {}).get("computers", {}).values()
+
+
+def problem_text(computer):
+    return f"has a problem since {day_time(computer['since'])}. {PROBLEMS[computer['state']]}"
+
+
 def record(use, code):
     return use.setdefault("people", {}).setdefault(code, {"requests": [], "used": {}, "told": {}, "counter": False})
 
 
-def split(readings, use, people):
-    """Splits each drop of the real quota by what everyone's requests at that time cost.
+def split(readings, use):
+    """Splits what was used of the real quota between the people.
 
-    A drop waits a few minutes, until every counter has reported.
+    Every check splits the last day anew, because a counter can report hours late. After a day, a drop is final.
     """
-    now = time.time()
-    counted = [use["people"][code] for code in people if code in use.get("people", {})]
-    for person in counted:
-        person["requests"] = [request for request in person["requests"] if request[0] > now - DAY]
+    now, people = time.time(), use.setdefault("people", {})
+    for person in people.values():
+        person["requests"] = [request for request in person["requests"] if request[0] > now - 2 * DAY]
     quotas = use.setdefault("quotas", {})
     for name, left, reset, at in readings:
         quota = quotas.get(name)
-        new_week = quota and seconds(quota["reset"]) <= now < seconds(reset)
+        # Google could also start a new week early.
+        new_week = quota and now < seconds(reset) and (
+            seconds(quota["reset"]) <= now or seconds(reset) > seconds(quota["reset"]) + DAY and left > quota["low"])
         if not quota or new_week or left > quota["low"] + 0.2:
             # Shares start from what is left now, which is everything in a new week.
             start = 1 if new_week else left
-            since = seconds(quota["reset"]) if new_week else at  # Earlier requests don't count.
+            since = min(seconds(quota["reset"]), at) if new_week else at  # Earlier requests don't count.
             quota = quotas[name] = {"start": start, "low": start, "at": since, "since": since, "unknown": 0, "drops": [],
                                     "back": bool(quota) and quota["left"] <= 0}
-            for person in counted:
+            for person in people.values():
                 person["used"].pop(name, None)
                 person["told"].pop(name, None)
                 person.get("tokens", {}).pop(name, None)
@@ -355,36 +379,51 @@ def split(readings, use, people):
             quota["low"] = left  # Google gave some back. After a smaller rise, only what goes below the old low is new use.
         quota.update(left=left, reset=reset, at=at)
     for name, quota in quotas.items():
-        for change in [change for change in quota["drops"] if change[1] <= now - SETTLE]:
-            begin, end, drop = change
-            first = max(begin - LAG, quota["since"] - 60)  # The counters round up to whole minutes.
-            costs = use.setdefault("costs", {}).setdefault(name, {})
-            made = [sum(token_cost(costs, model) * size for when, quota_name, model, size in person["requests"]
-                        if quota_name == name and first <= when <= end) for person in counted]
-            if not sum(made):
-                if end <= now - UNKNOWN:
-                    quota["unknown"] += drop
-                    quota["drops"].remove(change)
-                continue
-            quota["drops"].remove(change)
-            for person, cost in zip(counted, made):
-                if cost:
-                    person["used"][name] = person["used"].get(name, 0) + drop * cost / sum(made)
-            learned = quota.get("learned", first - 1)
-            learn(costs, counted, name, learned, first, end, drop)
-            quota["learned"] = max(learned, end)
+        final = quota.setdefault("final", {
+            "used": {code: person["used"].get(name, 0) for code, person in people.items()}, "unknown": quota["unknown"],
+            "costs": use.setdefault("costs", {}).get(name, {}), "until": quota.get("learned", quota["since"] - 61)})
+        quota["drops"].sort(key=lambda drop: drop[1])
+        while quota["drops"] and quota["drops"][0][1] <= now - DAY:
+            charge(final, quota["drops"].pop(0), name, quota["since"], use)
+        sums = copy.deepcopy(final)
+        for drop in quota["drops"]:
+            if drop[1] <= now - SETTLE:
+                charge(sums, drop, name, quota["since"], use)
+        quota["unknown"], use["costs"][name] = sums["unknown"], sums["costs"]
+        for code, part in sums["used"].items():
+            people[code]["used"][name] = part
 
 
-def learn(costs, counted, name, learned, first, end, drop):
-    """Learns what a model really costs, from a drop when one person was working with only that model."""
-    rows = [(number, *request) for number, person in enumerate(counted) for request in person["requests"]
-            if request[1] == name and min(first, learned + 1) <= request[0] <= end]
-    if len({(number, model) for number, _, _, model, _ in rows}) == 1:
-        used, size = costs.get(rows[0][3], [0, 0])
+def charge(sums, drop, name, since, use):
+    """Adds one drop to the people who worked at that time, by what their requests cost.
+
+    A drop waits until every counter has reported. If none reports any use, it becomes Unknown after 2 hours.
+    """
+    begin, end, part = drop
+    # It can hold use since the drop before it, and some of Google's delay. The counters round up to whole minutes.
+    first = max(min(begin - LAG, sums["until"] + 1), since - 60)
+    rows = [(code, model, size, when > sums["until"]) for code, person in use["people"].items()
+            for when, quota, model, size, *_ in person["requests"] if quota == name and first <= when <= end]
+    forgotten = begin < use.get("deaf", 0) < end
+    if not rows or forgotten:
+        if forgotten or end <= time.time() - UNKNOWN:
+            sums["unknown"] += part
+        return
+    costs = [token_cost(sums["costs"], model) * size for _, model, size, _ in rows]
+    for (code, *_), cost in zip(rows, costs):
+        sums["used"][code] = sums["used"].get(code, 0) + part * cost / sum(costs)
+    expected = sum(cost for (*_, new), cost in zip(rows, costs) if new) or sum(costs)
+    strange = any(used >= LEARNED for used, _ in sums["costs"].values()) and part > 4 * expected
+    if len({(code, model) for code, model, *_ in rows}) == 1 and not strange:
+        # One person worked with only one model, so this is what it really costs. In a strange drop, someone without a
+        # counter worked too.
+        model = rows[0][1]
+        used, size = sums["costs"].get(model, [0, 0])
         if used > 0.2:
             used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
         # A drop can come in parts. The tokens of a request count once.
-        costs[rows[0][3]] = [used + drop, size + sum(row[4] for row in rows if row[1] > learned)]
+        sums["costs"][model] = [used + part, size + sum(size for _, _, size, new in rows if new)]
+    sums["until"] = max(sums["until"], end)
 
 
 def token_cost(costs, model):
@@ -404,23 +443,22 @@ def counter_news(use, bot):
     """Tells the owner once when a counter has found a problem in itself. A counter that is only quiet is fine."""
     messages = []
     for code, person in bot["people"].items():
-        for computer in record(use, code).get("computers", {}).values():
+        for computer in computers_of(use, code):
             if computer["state"] != computer["told"]:
                 computer["told"] = computer["state"]
-                messages.append([bot["owner"], f"{person['name']}'s counter ({computer['system']}) has a problem since "
-                                               f"{day_time(computer['since'])}. {PROBLEMS[computer['state']]}"])
+                messages.append([bot["owner"], f"{person['name']}'s counter ({computer['system']}) {problem_text(computer)}"])
     return messages
 
 
 def counter_lines(use, code, name, times=True):
     """How someone's counters are, for each computer. With the name, so that the agent never takes them for another person's."""
     lines, newest = [], load(RELEASE).get("version", 0)
-    for computer in use.get("people", {}).get(code, {}).get("computers", {}).values():
+    for computer in computers_of(use, code):
         line = f"{name}'s counter ({computer['system']}): "
         if computer["state"] == "ok":
             line += "works" + (f", last report {day_time(computer['last'])}" if times else "")
         else:
-            line += f"has a problem since {day_time(computer['since'])}. {PROBLEMS[computer['state']]}"
+            line += problem_text(computer)
         if computer["version"] < newest:
             line += ("" if line.endswith(".") else ".") + (
                 " It gets the newest version by itself." if computer["version"] else " It is an old one. /counter sends the new one.")
@@ -455,7 +493,7 @@ def week_news(use, bot):
         if quota["start"] < 0.995:
             lines.append(f"I started counting when {quota['start'] * 100:.0f}% was left.")
         for code, person in bot["people"].items():
-            percent = next(percent for other, _, percent in shares(use, code, person) if other == name)
+            percent = next(percent for other, _, _, percent in shares(use, code, person) if other == name)
             lines.append(f"\n{person['name']}: {percent}% of {pros(person['pros'])} used")
             lines += token_lines(use, code, name)
         lines.append(f"\nUnknown: {quota['unknown'] * 100:.0f}% of the plan was used without a counter")
@@ -470,7 +508,7 @@ def token_lines(use, code, *names):
             for name in names or tokens for model, (count, new, cached, output) in tokens.get(name, {}).items()]
 
 
-def pause_people(use, people, pausing=True):
+def pause_people(use, people, pausing):
     """Tells the counters of people who have used all their Pros to pause Antigravity until the reset."""
     for code, person in people.items():
         known = record(use, code)
@@ -478,9 +516,8 @@ def pause_people(use, people, pausing=True):
             "until": seconds(quota["reset"]),
             "text": f"You have used all {pros(person['pros'])} of your share of the family plan for {name}. It is paused "
                     f"for you until {local_time(quota['reset'])}. Ask the owner of the plan if you need more.",
-        } for name, quota, percent in shares(use, code, person) if percent >= 100 and pausing}
+        } for name, quota, _, percent in shares(use, code, person) if percent >= 100 and pausing}
         last, at = known.get("pause", [{}, 0])
-        # The relay forgets after 12 hours.
         if known["counter"] and (pause != last or pause and time.time() - at > AGAIN):
             try:
                 post(f"{RELAY}/{code}-pause", json.dumps(pause).encode(), "text/plain")
@@ -490,24 +527,23 @@ def pause_people(use, people, pausing=True):
 
 
 def shares(use, code, person):
-    """How much of their own share of each quota a person has used, in percent."""
+    """How much of their own share of each quota a person has used, in Pros and in percent."""
     used = use.get("people", {}).get(code, {}).get("used", {})
     for name, quota in use.get("quotas", {}).items():
         share = quota["start"] * person["pros"] / PROS
         percent = int(used.get(name, 0) / share * 100 + 1e-6) if share else 0
-        yield name, quota, percent
+        yield name, quota, round(percent * person["pros"] / 100, 1), percent
 
 
 def share_lines(use, code, person):
     lines = []
-    for name, quota, percent in shares(use, code, person):
+    for name, quota, used, percent in shares(use, code, person):
         until = local_time(quota["reset"])
         if quota["left"] <= 0:
             lines.append(f"{name}: nothing left in the family plan until {until}")
         elif percent >= 100:
             lines.append(f"{name}: all {pros(person['pros'])} used ({percent}%), nothing left for you until {until}")
         else:
-            used = round(percent * person["pros"] / 100, 1)
             lines.append(f"{name}: {used:g} of {pros(person['pros'])} used ({percent}%), "
                          f"{pros(round(person['pros'] - used, 1))} left ({100 - percent}%), resets {until}")
     return lines
@@ -535,12 +571,12 @@ def person_news(use, people, owner):
     for code, person in people.items():
         told = record(use, code)["told"]
         changed = False
-        for name, quota, percent in shares(use, code, person):
+        for name, quota, _, percent in shares(use, code, person):
             step = 100 if percent >= 100 else 50 if percent >= 50 else 0
             before, given = told.get(name, [0, person["pros"]])
-            told[name] = [step, person["pros"]]
+            told[name] = [max(step, before), person["pros"]]
             if given != person["pros"]:
-                changed = True
+                changed, told[name] = True, [step, person["pros"]]
             elif step > before and quota["left"] > 0:
                 changed = True
                 messages.append([owner, f"{person['name']} has used {percent}% of their {pros(person['pros'])} for {name}."])
@@ -556,14 +592,14 @@ def pros(count):
 # ------------------------------------------------------- Updates of the counter
 
 
-def digest(program):
-    return hashlib.sha256(program.encode()).hexdigest()
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def by_hand(use, bot):
     """The people whose counter can't take the update by itself, because it is an old one or not there yet."""
     return [code for code, person in bot["people"].items() if person["chat"] not in (None, bot["owner"])
-            and not any(computer["version"] for computer in record(use, code).get("computers", {}).values())]
+            and not any(computer["version"] for computer in computers_of(use, code))]
 
 
 def ask_release(use, bot):
@@ -608,9 +644,8 @@ def offer_release(use, bot):
     """Puts the released counter on the relay, until every counter that can update itself has it."""
     new = load(RELEASE)
     version, at = use.get("offered", [0, 0])
-    old = [computer for person in use.get("people", {}).values() for computer in person.get("computers", {}).values()
-           if 0 < computer["version"] < new["version"]]
-    if old and (version != new["version"] or time.time() - at > AGAIN):
+    behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
+    if behind and (version != new["version"] or time.time() - at > AGAIN):
         packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
         pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
         try:
@@ -920,19 +955,16 @@ def offer_names(bot, chat):
 def press(query):
     """Someone tapped a button of the bot."""
     bot, sender, data = load(BOT), query["from"], query.get("data", "")
-    if data.startswith("release "):
-        telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
-        if sender["id"] == bot["owner"]:
-            say(bot, bot["owner"], release(bot, data.split()[1]))
-        return
-    choose_name(query)
-
-
-def choose_name(query):
-    bot, sender = load(BOT), query["from"]
-    code = next((c for c, person in bot["people"].items() if person["invite"] and name_key(c) == query.get("data")), None)
-    joined = any(person["chat"] == sender["id"] for person in bot["people"].values())
     telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
+    if not data.startswith("release "):
+        choose_name(bot, sender, data)
+    elif sender["id"] == bot["owner"]:
+        say(bot, bot["owner"], release(bot, data.split()[1]))
+
+
+def choose_name(bot, sender, key):
+    code = next((c for c, person in bot["people"].items() if person["invite"] and name_key(c) == key), None)
+    joined = any(person["chat"] == sender["id"] for person in bot["people"].values())
     if joined or not in_group(bot, sender["id"]):
         return
     if not code:
@@ -947,7 +979,7 @@ def choose_name(query):
 
 
 def name_key(code):
-    return hashlib.sha256(code.encode()).hexdigest()[:16]  # The code itself is secret.
+    return digest(code)[:16]  # The code itself is secret.
 
 
 def in_group(bot, user):
@@ -1011,7 +1043,7 @@ def say(bot, chat, words, reply_to=None):
 
 
 def owner_command(bot, text):
-    """Reads /add and /remove. One message can hold several, and each can name several people."""
+    """Answers /pause, /add and /remove, and shows the plan for anything else. One message can hold several /add and /remove."""
     word, _, rest = text.lower().partition(" ")
     if word == "/pause" and rest.strip() in ("on", "off"):
         bot["pausing"] = rest.strip() == "on"
@@ -1046,19 +1078,37 @@ def plan_text(use):
     return "\n".join(lines)
 
 
-def overview(bot, links=True):
-    use, people = load(USE), bot["people"]
-    parts = [plan_text(use)]
-    for code, person in people.items():
-        lines = [f"{person['name']} ({pros(person['pros'])})", *share_lines(use, code, person), *token_lines(use, code)]
-        if person["invite"]:
-            lines.append("Has not joined yet" + (f": {invite(bot, person)}" if links else ""))
-        else:
-            lines += counter_lines(use, code, person["name"])
+def who_used_what(use, people):
+    """Each quota, and what everyone has used of it."""
+    parts = []
+    for name, quota in use.get("quotas", {}).items():
+        lines = [quota_line(name, quota["left"], quota["reset"])]
+        for code, person in people.items():
+            used, percent = next((used, percent) for other, _, used, percent in shares(use, code, person) if other == name)
+            lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%)"
+                         + ("" if computers_of(use, code) else ", no counter yet"))
+        used = {code: person["used"].get(name, 0) for code, person in use["people"].items()}
+        for what, part in (("Taken out of the plan", sum(part for code, part in used.items() if code not in people)),
+                           ("Unknown, used without a counter", quota["unknown"]),
+                           ("New, waits for the counters", quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))):
+            if part >= 0.005:
+                lines.append(f"- {what}: {pros(round(part * PROS / quota['start'], 1))}")
         parts.append("\n".join(lines))
+    return parts or ["The first reading comes in a few minutes."]
+
+
+def overview(bot, links=True):
+    """Everything that the owner can see."""
+    use, people = load(USE), bot["people"]
+    parts = [TITLE, *who_used_what(use, people)]
+    parts += [f"{person['name']} has not joined yet" + (f": {invite(bot, person)}" if links else "")
+              for person in people.values() if person["invite"]]
+    parts.append("\n".join(line for code, person in people.items() if computers_of(use, code)
+                           for line in counter_lines(use, code, person["name"])))
+    parts += ["\n".join([f"{person['name']}'s tokens since the reset:", *lines]) for code, person in people.items()
+              if (lines := token_lines(use, code))]
     for group, title in bot["groups"].items():
-        title = re.sub(r"[^\w .()-]", "", title)[:40]  # Others can change it, and the agent reads this.
-        parts.append(f"Group {title}: I " + ("see every message and answer when I can help." if group in bot["reads"] else
+        parts.append(f"Group {plain(title)}: I " + ("see every message and answer when I can help." if group in bot["reads"] else
                      f"only see /usage, @{bot['username']} and replies to me. Make me an admin there to see every message."))
     parts.append(f"{sum(p['pros'] for p in people.values())} of {PROS} Pros given out.\n"
                  f"Change them in {bot['plan']}, or here:\n"
@@ -1066,7 +1116,7 @@ def overview(bot, links=True):
                  "Or just write what you want, like: give Sam 2 and Kim 1\n"
                  f"{pause_text(bot)}\n"
                  "/usage shows this list")
-    return "\n\n".join(parts)
+    return "\n\n".join(filter(None, parts))
 
 
 def own_counter(bot, code):
@@ -1147,6 +1197,8 @@ def keep_asking():
             if owner:
                 plan = ", ".join(f"{person['name']} = {person['pros']}" for person in bot["people"].values())
                 prompt += f"\n\n{OWNER_RULE.format(plan=plan or 'nobody yet')}"
+            if chat["id"] != bot["owner"]:
+                prompt += f"\n\n{OTHERS_RULE}"
             reply = agent_reply(str(chat["id"]), title, hidden, prompt if asked else f"{prompt}\n\n{GROUP_RULE}")
             last_problem = None
             if owner:
@@ -1268,13 +1320,12 @@ def setup(plan=""):
     show_commands(bot)
     here = Path(__file__).resolve()
     FOLDER.mkdir(exist_ok=True)
+    newest = here.parent / "counter" / COUNTER.name
+    if not RELEASE.exists():  # Everyone keeps the counter from before until the owner says yes to a new one.
+        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text()})
     if here != SCRIPT.resolve():
-        if COUNTER.exists() and not RELEASE.exists():
-            save(RELEASE, {"version": 0, "program": COUNTER.read_text()})  # Everyone keeps this until the owner says yes.
         shutil.copyfile(here, SCRIPT)
-        shutil.copyfile(here.parent / "counter" / COUNTER.name, COUNTER)
-    if not RELEASE.exists():
-        save(RELEASE, {"version": 0, "program": COUNTER.read_text()})
+        shutil.copyfile(newest, COUNTER)
     if not KEY.exists():
         KEY.touch(mode=0o600)
         KEY.write_bytes(openssl("genrsa", "3072"))
