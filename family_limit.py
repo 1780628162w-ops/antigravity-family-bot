@@ -830,9 +830,13 @@ def watch_plan():
     file, new = Path(bot["plan"]), []
     try:
         start_plan(bot)
-        if time.time() - file.stat().st_mtime < 20:
+        found = file.stat()
+        if time.time() - found.st_mtime < 20 or not found.st_size:
             return  # Someone may still be writing.
         new = follow_plan(bot)
+        now = file.stat()
+        if (now.st_mtime, now.st_size) != (found.st_mtime, found.st_size):
+            return  # Someone has just written, so it can have been half there.
         news = "The plan file has changed.\n\n" + overview(bot) if bot["people"] != before["people"] else ""
     except (OSError, ValueError) as error:
         bot["problem"] = str(error)
