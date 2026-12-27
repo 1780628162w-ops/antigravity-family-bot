@@ -28,6 +28,7 @@ import hashlib
 import html
 import http.client
 import json
+import math
 import os
 import plistlib
 import queue
@@ -109,31 +110,48 @@ OFFLINE = (OSError, ValueError, http.client.HTTPException)
 
 
 def load(path):
-    return json.loads(path.read_text()) if path.exists() else {}
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
 def save(path, data):
-    draft = path.with_suffix(".new")
-    draft.unlink(missing_ok=True)
-    draft.touch(mode=0o600)
-    draft.write_text(json.dumps(data))
-    draft.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".new")
+    draft = Path(temp)
+    try:
+        os.chmod(draft, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        draft.replace(path)
+    except Exception:
+        draft.unlink(missing_ok=True)
+        raise
 
 
 def hermes_setting(name):
     """A setting of the owner's own Hermes bot."""
     env = HERMES / ".env"
-    for line in env.read_text().splitlines() if env.exists() else []:
-        key, _, value = line.partition("=")
-        if key.strip() == name:
-            return value.strip().strip("\"'").replace(" ", "")
+    for line in env.read_text(encoding="utf-8").splitlines() if env.exists() else []:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, found, value = line.partition("=")
+        key = re.sub(r"^export\s+", "", key.strip())
+        if found and key == name:
+            value = value.strip()
+            if value[:1] in ("\"", "'") and value[:1] in value[1:]:
+                value = value[1:value.index(value[0], 1)]
+            else:
+                value = value.split("#", 1)[0].strip()
+            return value.replace(" ", "")
     return ""
 
 
 def find_command(name, *places):
     # Scheduled jobs can run with a short PATH.
-    places = [Path.home() / ".local/bin" / name, *places]
-    found = shutil.which(name) or next((str(p) for p in places if p.exists()), None)
+    roots = [Path.home() / ".local/bin" / name, *places]
+    candidates = [p.with_name(p.name + s) for p in roots
+                  for s in ((("",) if p.suffix else (".exe", ".cmd", ".bat")) if os.name == "nt" else ("",))]
+    found = shutil.which(name) or next((str(p) for p in candidates if p.exists()), None)
     if not found:
         raise RuntimeError(f"Could not find the {name} command")
     return found
@@ -147,14 +165,15 @@ def read_quota():
     agy = find_command("agy", Path.home() / ".gemini/bin/agy")
     # Without --log-file, every run would leave a log file behind.
     result = subprocess.run([agy, "--log-file", os.devnull, "usage", "--json"], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise RuntimeError("agy could not read the quota")
     return [
-        (QUOTAS[bucket["id"]], bucket["remaining_fraction"], bucket["reset_time"])
+        (QUOTAS[bucket["id"]], max(0.0, min(1.0, float(bucket["remaining_fraction"]))), bucket["reset_time"])
         for group in json.loads(result.stdout)["command"]["data"]["groups"]
         for bucket in group["buckets"]
         if bucket["id"] in QUOTAS and not bucket.get("disabled")
+        and isinstance(bucket.get("remaining_fraction"), (int, float)) and bucket.get("reset_time")
     ]
 
 
@@ -206,7 +225,8 @@ def steady(readings, recent):
     """
     highest = []
     for name, left, reset in readings:
-        last = recent[name] = [*recent.get(name, []), [time.time(), left, reset]][-5:]
+        same_week = [reading for reading in recent.get(name, []) if reading[2] == reset]
+        last = recent[name] = [*same_week, [time.time(), left, reset]][-5:]
         at, left, reset = max(last, key=lambda reading: reading[1])
         highest.append((name, left, reset, at))
     return highest
@@ -214,9 +234,10 @@ def steady(readings, recent):
 
 def check():
     """Reads the quota once and sends everything that is new."""
+    raw_readings = try_quota()
     bot, use = load(BOT), load(USE)
     unsent = use.setdefault("unsent", [])
-    readings = steady(try_quota(), use.setdefault("recent", {}))
+    readings = steady(raw_readings, use.setdefault("recent", {}))
     use["misses"] = 0 if readings else use.get("misses", 0) + 1
     if use["misses"] == MISSES:
         unsent.append([bot["owner"], "I have not been able to read the quota for an hour. "
@@ -226,6 +247,7 @@ def check():
         unsent += [[chat, "\n".join([TITLE, *lines])] for chat in (bot["owner"], *map(int, bot["groups"]))]
     deliver(bot, use)  # First, so a problem with the shares can't stop it.
     collect(bot, use)
+    bot = load(BOT)
     unsent += week_news(use, bot)  # Before the split starts a new week.
     split(readings, use)
     unsent += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
@@ -236,8 +258,10 @@ def check():
     offer_release(use, bot)
     save(USE, use)
     # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
-    usage_file(bot).write_text(
-        f"Written by the family bot at {time.strftime('%a %-d %b, %-I:%M %p')}. Don't edit.\n\n{overview(bot, links=False)}\n")
+    out = usage_file(bot)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        f"Written by the family bot at {day_time()}. Don't edit.\n\n{overview(bot, links=False)}\n", encoding="utf-8")
 
 
 def usage_file(bot):
@@ -251,11 +275,28 @@ def deliver(bot, use):
         save(USE, use)
 
 
+def chunks(text, limit=4000):
+    parts = []
+    while text:
+        if len(text) <= limit:
+            parts.append(text)
+            break
+        cut = text.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+            parts.append(text[:cut])
+            text = text[cut:]
+        else:
+            parts.append(text[:cut])
+            text = text[cut + 1:]
+    return parts
+
+
 def send(bot, chat, text):
     """False if it is worth trying again later."""
     try:
-        for start in range(0, len(text), 4000):  # Telegram's limit is 4096.
-            telegram(bot["token"], "sendMessage", chat_id=chat, text=text[start:start + 4000])
+        for part in chunks(text):  # Telegram's limit is 4096.
+            telegram(bot["token"], "sendMessage", chat_id=chat, text=part)
     except urllib.error.HTTPError as error:
         return error.code in (400, 403)  # They have not started the bot, or have blocked it.
     except OFFLINE:
@@ -264,6 +305,18 @@ def send(bot, chat, text):
 
 
 # -------------------------------------------------------------------- Shares
+
+
+GEMINI_MODELS = re.compile(r"gemini|neon|carbon|hydrogen|helium|orchestrator|genie|^(auto|pro|flash|flash[-_ ]?lite)$", re.I)
+
+
+def quota_of(model):
+    return "Gemini" if GEMINI_MODELS.search(model) else "Claude and GPT"
+
+
+def add_tokens(person, quota, model, counts):
+    week = person.setdefault("tokens", {}).setdefault(quota, {})
+    week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), counts)]
 
 
 def collect(bot, use):
@@ -280,9 +333,10 @@ def collect(bot, use):
             messages = [json.loads(line) for line in response]
     except OFFLINE:
         return  # The next run gets them.
-    if time.time() - use.get("heard", time.time()) > DAY / 2:
-        use["deaf"] = time.time() - DAY / 2  # The relay has forgotten what came before this.
-    use["heard"] = time.time()
+    now = time.time()
+    if now - use.get("heard", now) > DAY / 2:
+        use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
+    use["heard"] = now
     for message in sorted((m for m in messages if m.get("event") == "message"), key=lambda m: m["time"]):
         if message["id"] in last["ids"] or message["topic"] not in bot["people"]:
             continue
@@ -290,21 +344,38 @@ def collect(bot, use):
             last = {"time": message["time"], "ids": []}
         last["ids"].append(message["id"])
         person = record(use, message["topic"])
-        person["counter"] = True
         try:
             report = json.loads(message["message"])
-            note_computer(person, report, message["time"])
-            for minutes_ago, model, *numbers in report["use"]:
+            if not isinstance(report, dict) or not isinstance(report.get("use"), list):
+                raise ValueError("not a counter report")
+            rows = []
+            for entry in report["use"]:
+                minutes_ago, model, *numbers = entry
+                if not isinstance(model, str) or len(numbers) < 4:
+                    raise ValueError("invalid usage row")
+                ago = float(minutes_ago)
+                if not math.isfinite(ago):
+                    raise ValueError("invalid minutes_ago")
                 model = plain(model)
                 count, new, cached, output = (min(10 ** 9, max(0, int(number))) for number in numbers[:4])
-                known = str(numbers[4])[:8] if len(numbers) > 4 else None
-                if known and any(known in request[4:] for request in person["requests"]):
+                known = str(numbers[4])[:8] if len(numbers) > 4 and numbers[4] is not None else None
+                rows.append((ago, model, count, new, cached, output, known))
+            person["counter"] = True
+            note_computer(person, report, message["time"])
+            for ago, model, count, new, cached, output, known in rows:
+                if not (count or new or cached or output):
+                    continue
+                if known and any(known == request[4] for request in person["requests"] if len(request) > 4):
                     continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
-                quota = "Gemini" if "gemini" in model.lower() else "Claude and GPT"
-                person["requests"].append([message["time"] - 60 * max(0, int(minutes_ago)), quota, model, size, known])
-                week = person.setdefault("tokens", {}).setdefault(quota, {})
-                week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), (count, new, cached, output))]
+                quota = quota_of(model)
+                when = message["time"] - 60 * max(0.0, ago)
+                counts = [count, new, cached, output]
+                person["requests"].append([when, quota, model, size, known, counts])
+                saved = use.get("quotas", {}).get(quota)
+                ended = saved and seconds(saved["reset"]) <= now and when >= seconds(saved["reset"])
+                if not saved or (when >= saved["since"] - 60 and not ended):
+                    add_tokens(person, quota, model, counts)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass  # Not from a counter.
     use["last"] = last
@@ -370,28 +441,39 @@ def split(readings, use):
                 person["used"].pop(name, None)
                 person["told"].pop(name, None)
                 person.get("tokens", {}).pop(name, None)
+                for request in person["requests"]:
+                    if request[1] == name and request[0] >= since - 60 and len(request) > 5:
+                        add_tokens(person, name, request[2], request[5])
         if left < quota["low"]:
             quota["drops"].append([*sorted([quota["at"], at]), quota["low"] - left])
             quota["low"] = left
         elif left > quota["low"] == quota["start"]:
             quota.update(start=left, low=left)  # The first reading was in a short drop.
+            quota.pop("told", None)
         elif left > quota["low"] + 0.02:
             quota["low"] = left  # Google gave some back. After a smaller rise, only what goes below the old low is new use.
+            quota.pop("told", None)
         quota.update(left=left, reset=reset, at=at)
     for name, quota in quotas.items():
         final = quota.setdefault("final", {
             "used": {code: person["used"].get(name, 0) for code, person in people.items()}, "unknown": quota["unknown"],
             "costs": use.setdefault("costs", {}).get(name, {}), "until": quota.get("learned", quota["since"] - 61)})
+        final.setdefault("paid", {})
         quota["drops"].sort(key=lambda drop: drop[1])
         while quota["drops"] and quota["drops"][0][1] <= now - DAY:
             charge(final, quota["drops"].pop(0), name, quota["since"], use)
+        final["paid"] = {k: v for k, v in final["paid"].items() if float(k.split(":", 1)[0]) > now - 2 * DAY}
         sums = copy.deepcopy(final)
+        charged_recent = 0.0
         for drop in quota["drops"]:
             if drop[1] <= now - SETTLE:
+                before_total = sums["unknown"] + sum(sums["used"].values())
                 charge(sums, drop, name, quota["since"], use)
+                charged_recent += sums["unknown"] + sum(sums["used"].values()) - before_total
         quota["unknown"], use["costs"][name] = sums["unknown"], sums["costs"]
-        for code, part in sums["used"].items():
-            people[code]["used"][name] = part
+        quota["waiting"] = max(0.0, sum(drop[2] for drop in quota["drops"]) - charged_recent)
+        for code, person in people.items():
+            person["used"][name] = sums["used"].get(code, 0)
 
 
 def charge(sums, drop, name, since, use):
@@ -401,28 +483,56 @@ def charge(sums, drop, name, since, use):
     """
     begin, end, part = drop
     # It can hold use since the drop before it, and some of Google's delay. The counters round up to whole minutes.
-    first = max(min(begin - LAG, sums["until"] + 1), since - 60)
-    rows = [(code, model, size, when > sums["until"]) for code, person in use["people"].items()
-            for when, quota, model, size, *_ in person["requests"] if quota == name and first <= when <= end]
+    first = max(min(begin - LAG, sums["until"]), since - 60)
+    rows, seen = [], {}
+    for code, person in use["people"].items():
+        for when, quota, model, size, *rest in person["requests"]:
+            known = rest[0] if rest else None
+            seq = seen[when, code, model] = seen.get((when, code, model), 0) + 1
+            if quota == name and first <= when <= end:
+                key = f"{when:.3f}:{code}:{known or f'{model}:{seq}'}"
+                rows.append((key, code, model, size, when > sums["until"]))
     forgotten = begin < use.get("deaf", 0) < end
     if not rows or forgotten:
         if forgotten or end <= time.time() - UNKNOWN:
             sums["unknown"] += part
         return
-    costs = [token_cost(sums["costs"], model) * size for _, model, size, _ in rows]
-    for (code, *_), cost in zip(rows, costs):
-        sums["used"][code] = sums["used"].get(code, 0) + part * cost / sum(costs)
+    paid = sums.setdefault("paid", {})
+    known_costs = any(used >= LEARNED and total for used, total in sums["costs"].values())
+    costs = [token_cost(sums["costs"], model) * size for _, _, model, size, _ in rows]
+    has_new = any(new for *_, new in rows)
+    if not has_new:
+        weights = costs
+    elif begin > sums["until"]:
+        new_expected = sum(cost for (*_, new), cost in zip(rows, costs) if new)
+        spillover = known_costs and part > 1.5 * new_expected
+        weights = [cost if new or not paid.get(key) else (max(0.0, cost - paid[key]) if spillover else 0.0)
+                   for (key, *_, new), cost in zip(rows, costs)]
+    elif known_costs:
+        weights = [cost if new else max(0.0, cost - paid.get(key, 0.0)) for (key, *_, new), cost in zip(rows, costs)]
+    else:
+        rate = (sum(paid.get(key, 0.0) for key, *_ in rows) + part) / sum(costs)
+        weights = [rate * cost if new else max(0.0, rate * cost - paid.get(key, 0.0)) for (key, *_, new), cost in zip(rows, costs)]
+    if sum(weights) <= 0:
+        weights = [cost if new else 0.0 for (*_, new), cost in zip(rows, costs)] if has_new else costs
+    total_weight = sum(weights)
+    for (key, code, *_), weight in zip(rows, weights):
+        if weight > 0:
+            share = part * weight / total_weight
+            sums["used"][code] = sums["used"].get(code, 0) + share
+            paid[key] = paid.get(key, 0.0) + share
     expected = sum(cost for (*_, new), cost in zip(rows, costs) if new) or sum(costs)
-    strange = any(used >= LEARNED for used, _ in sums["costs"].values()) and part > 4 * expected
-    if len({(code, model) for code, model, *_ in rows}) == 1 and not strange:
+    strange = known_costs and part > 4 * expected
+    active = [row for row, weight in zip(rows, weights) if weight > 1e-12]
+    if len({(code, model) for _, code, model, *_ in active}) == 1 and not strange:
         # One person worked with only one model, so this is what it really costs. In a strange drop, someone without a
         # counter worked too.
-        model = rows[0][1]
+        model = active[0][2]
         used, size = sums["costs"].get(model, [0, 0])
         if used > 0.2:
             used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
         # A drop can come in parts. The tokens of a request count once.
-        sums["costs"][model] = [used + part, size + sum(size for _, _, size, new in rows if new)]
+        sums["costs"][model] = [used + part, size + sum(size for _, _, _, size, new in active if new)]
     sums["until"] = max(sums["until"], end)
 
 
@@ -478,8 +588,15 @@ def watch_counters(use, bot):
         pass  # The next run tries again.
 
 
-def day_time(when):
-    return time.strftime("%a %-d %b, %-I:%M %p", time.localtime(when))
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def day_time(when=None):
+    local = time.localtime(time.time() if when is None else when)
+    hour = local.tm_hour % 12 or 12
+    half = "AM" if local.tm_hour < 12 else "PM"
+    return f"{DAYS[local.tm_wday]} {local.tm_mday} {MONTHS[local.tm_mon - 1]}, {hour}:{local.tm_min:02d} {half}"
 
 
 def week_news(use, bot):
@@ -604,7 +721,7 @@ def by_hand(use, bot):
 
 def ask_release(use, bot):
     """Asks the owner once for each new version of the counter on this computer. Nothing goes out before the answer."""
-    new = digest(COUNTER.read_text())
+    new = digest(COUNTER.read_text(encoding="utf-8"))
     if new in (use.get("asked"), digest(load(RELEASE)["program"])):
         return
     names = [bot["people"][code]["name"] for code in by_hand(use, bot)]
@@ -622,7 +739,7 @@ def ask_release(use, bot):
 
 def release(bot, asked):
     """After the owner's yes: signs exactly the version that they were asked about, so that the counters take it."""
-    program, before = COUNTER.read_text(), load(RELEASE)
+    program, before = COUNTER.read_text(encoding="utf-8"), load(RELEASE)
     if digest(program)[:16] != asked or program == before["program"]:
         return "That version is out already, or there is a newer one."
     version = int(time.time())
@@ -658,7 +775,8 @@ def offer_release(use, bot):
 
 
 def openssl(*command, text=""):
-    result = subprocess.run(["openssl", *command], input=text.encode(), capture_output=True)
+    program = find_command("openssl", Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl")
+    result = subprocess.run([program, *command], input=text.encode(), capture_output=True)
     if result.returncode:
         raise RuntimeError("openssl did not work")
     return result.stdout
@@ -676,7 +794,7 @@ def plan_line(line):
 def read_plan(bot):
     """The Pros of each person, from the file that the owner or the family agent writes."""
     plan = {}
-    for line in Path(bot["plan"]).read_text().splitlines():
+    for line in Path(bot["plan"]).read_text(encoding="utf-8").splitlines():
         if re.match(r"\s*[-*]\s", line):
             name, number = plan_line(line)
             if not number:
@@ -692,10 +810,10 @@ def read_plan(bot):
 def write_plan(bot, name, number):
     """Changes one line of the plan file. Without Pros, the line goes away."""
     file = Path(bot["plan"])
-    lines = file.read_text().splitlines()
+    lines = file.read_text(encoding="utf-8").splitlines()
     at = next((i for i, line in enumerate(lines) if (plan_line(line)[0] or "").lower() == name.lower()), len(lines))
     lines[at:at + 1] = [f"- {name}: {number}"] if number else []
-    file.write_text("\n".join(lines) + "\n")
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def follow_plan(bot):
@@ -724,7 +842,15 @@ def change_plan(bot, changes):
         plan = read_plan(bot)
     except (OSError, ValueError) as error:
         return f"Please fix the plan file first, {bot['plan']}:\n{error}"
-    changes = {next((known for known in plan if known.lower() == name.lower()), name): number for name, number in changes.items()}
+    folded = {}
+    for name, number in changes.items():
+        match = next((known for known in plan if known.lower() == name.lower()),
+                     next((prev for prev in folded if prev.lower() == name.lower()), name))
+        if match in folded and match not in plan and match != name:
+            del folded[match]
+            match = name
+        folded[match] = number
+    changes = folded
     for name, number in changes.items():
         if name not in plan and not number:
             return f"{name or 'That person'} is not on the list. Write the name as you added it, like /remove Sam"
@@ -778,7 +904,9 @@ def watch_plan():
     bot, before = load(BOT), load(BOT)
     file = Path(bot["plan"])
     if not file.exists():
-        file.write_text(PLAN + "".join(f"- {person['name']}: {person['pros']}\n" for person in bot["people"].values()))
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(PLAN + "".join(f"- {person['name']}: {person['pros']}\n" for person in bot["people"].values()),
+                        encoding="utf-8")
     if time.time() - file.stat().st_mtime < 20:
         return  # Someone may still be writing.
     new = []
@@ -955,10 +1083,13 @@ def offer_names(bot, chat):
 def press(query):
     """Someone tapped a button of the bot."""
     bot, sender, data = load(BOT), query["from"], query.get("data", "")
-    telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
+    try:
+        telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
+    except OFFLINE:
+        pass  # A button tap that waited while the bot was asleep still works.
     if not data.startswith("release "):
         choose_name(bot, sender, data)
-    elif sender["id"] == bot["owner"]:
+    elif sender["id"] == bot["owner"] and len(data.split()) > 1:
         say(bot, bot["owner"], release(bot, data.split()[1]))
 
 
@@ -1036,8 +1167,8 @@ def answer_group(bot, message, text):
 
 
 def say(bot, chat, words, reply_to=None):
-    for start in range(0, len(words), 4000):  # Telegram's limit is 4096.
-        telegram(bot["token"], "sendMessage", chat_id=chat, text=words[start:start + 4000],
+    for part in chunks(words):  # Telegram's limit is 4096.
+        telegram(bot["token"], "sendMessage", chat_id=chat, text=part,
                  link_preview_options={"is_disabled": True},
                  **({"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}} if reply_to else {}))
 
@@ -1045,14 +1176,15 @@ def say(bot, chat, words, reply_to=None):
 def owner_command(bot, text):
     """Answers /pause, /add and /remove, and shows the plan for anything else. One message can hold several /add and /remove."""
     word, _, rest = text.lower().partition(" ")
-    if word == "/pause" and rest.strip() in ("on", "off"):
+    if word.partition("@")[0] == "/pause" and rest.strip() in ("on", "off"):
         bot["pausing"] = rest.strip() == "on"
         save(BOT, bot)
         return pause_text(bot) + " The counters hear about it in a few minutes."
     changes, known = {}, {person["name"].lower(): person["pros"] for person in bot["people"].values()}
     parts = re.split(r"(?:^|\s)/(add|remove)(?:@\w+)?(?=\s|$)", text, flags=re.I)[1:]
     for word, rest in zip(parts[::2], parts[1::2]):
-        for item in re.split(r"[,;\n\uff0c\u3001]+", rest.strip(" ,;\n")):
+        cleaned = rest.strip(" ,;\n\uff0c\u3001")
+        for item in re.split(r"[,;\n\uff0c\u3001]+", cleaned) if cleaned else [""]:
             name, number = re.fullmatch(r"(.*?)(?: (\d+) ?(?:pros?)?)?", " ".join(item.split()), re.I).groups()
             changes[name] = 0 if word.lower() == "remove" else int(number or known.get(name.lower(), 1))
             if word.lower() == "add" and not changes[name]:
@@ -1088,10 +1220,11 @@ def who_used_what(use, people):
             lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%)"
                          + ("" if computers_of(use, code) else ", no counter yet"))
         used = {code: person["used"].get(name, 0) for code, person in use["people"].items()}
+        waiting_part = quota.get("waiting", quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))
         for what, part in (("Taken out of the plan", sum(part for code, part in used.items() if code not in people)),
                            ("Unknown, used without a counter", quota["unknown"]),
-                           ("New, waits for the counters", quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))):
-            if part >= 0.005:
+                           ("New, waits for the counters", waiting_part)):
+            if quota["start"] and part >= 0.005:
                 lines.append(f"- {what}: {pros(round(part * PROS / quota['start'], 1))}")
         parts.append("\n".join(lines))
     return parts or ["The first reading comes in a few minutes."]
@@ -1121,9 +1254,12 @@ def overview(bot, links=True):
 
 def own_counter(bot, code):
     """The counter with this person's own code in it. The owner tries a new version first."""
-    config = json.dumps({"url": f"{RELAY}/{code}", "updates": f"{RELAY}/{bot['updates']}", "version": int(time.time()),
+    released = load(RELEASE)
+    is_owner = bot["people"][code]["chat"] == bot["owner"]
+    version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
+    config = json.dumps({"url": f"{RELAY}/{code}", "updates": f"{RELAY}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
-    program = COUNTER.read_text() if bot["people"][code]["chat"] == bot["owner"] else load(RELEASE)["program"]
+    program = COUNTER.read_text(encoding="utf-8") if is_owner else released["program"]
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
 
 
@@ -1151,11 +1287,13 @@ def send_counter(bot, chat, code):
 MAC_LINE = ("f=\"$(find ~/Downloads -maxdepth 2 -name 'family-counter*.js' -print0 | xargs -0 ls -t | head -1)\"; "
             "[ -z \"$f\" ] && echo 'Save family-counter.js in Downloads first.' || ELECTRON_RUN_AS_NODE=1 "
             "\"$(find /Applications -maxdepth 4 -path '*/Antigravity*.app/Contents/MacOS/*' | head -1)\" \"$f\"")
-WINDOWS_LINE = ("$d = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path; "  # It can be on another drive.
+WINDOWS_LINE = ("$d = try { (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch {}; "
+                "if (!$d) { $d = \"$HOME\\Downloads\" }; "  # Works when Downloads is on another drive, and over SSH.
                 "$f = (gci $d -Depth 1 -fi family-counter*.js -ea 0 | sort LastWriteTime | select -l 1).FullName; "
-                "if (!$f) { 'Save family-counter.js in Downloads first.' } else { $env:ELECTRON_RUN_AS_NODE=1; "
-                "& (gci $env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe | select -f 1).FullName $f | Out-Host; "
-                "ri env:ELECTRON_RUN_AS_NODE }")
+                "$p = (gci \"$env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe\",\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | select -f 1).FullName; "
+                "if (!$p) { $p = (gcm node -ea 0).Source }; "
+                "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$p) { 'Install Antigravity or Node.js first.' } "
+                "else { $env:ELECTRON_RUN_AS_NODE=1; & $p $f | Out-Host; ri env:ELECTRON_RUN_AS_NODE }")
 
 
 # -------------------------------------------------------------------- Agent
@@ -1184,13 +1322,15 @@ def keep_asking():
             except Exception as error:
                 last_problem = log(error, last_problem)
             continue
-        chat, name = message["chat"], message.get("from", {}).get("first_name") or "Someone"
+        chat = message["chat"]
+        name = re.sub(r"[\r\n\[\]]+", " ", message.get("from", {}).get("first_name") or "").strip()[:40] or "Someone"
         try:
             bot = load(BOT)
             if asked:
                 telegram(bot["token"], "sendChatAction", chat_id=chat["id"], action="typing")
             # The owner sees their own chat and the groups in Hermes, but not the private chats of others.
-            title = f"Telegram: {chat.get('title') or name}"
+            group_title = re.sub(r"[\r\n\[\]]+", " ", chat.get("title") or "").strip()[:40]
+            title = f"Telegram: {group_title or name}"
             hidden = chat["type"] == "private" and chat["id"] != bot["owner"]
             prompt = f"Telegram message from {name}:\n{text}\n\n[Numbers right now: {numbers}\n{pause_text(bot)}]"
             owner = message.get("from", {}).get("id") == bot["owner"]
@@ -1216,13 +1356,28 @@ def keep_asking():
             last_problem = log(error, last_problem)
 
 
+def spoken_numbers(said):
+    found = {int(number) for number in re.findall(r"\d+", said)}
+    rest = said
+    for word, value in sorted(CHINESE_NUMBERS.items(), key=lambda item: -len(item[0])):
+        if word in rest:
+            found.add(value)
+            rest = rest.replace(word, " ")
+    found |= {ENGLISH_NUMBERS[word] for word in re.findall(r"[a-z]+", said) if word in ENGLISH_NUMBERS}
+    return found
+
+
 def follow_agent(reply, text, private):
     """Changes the plan as the agent wrote it down for the owner, and puts the real result in its place."""
-    wishes = {name: int(number) for name, number in re.findall(SET_LINE, reply)}
+    wishes = {}
+    for name, number in re.findall(SET_LINE, reply):
+        prior = next((prev for prev in wishes if prev.lower() == name.lower()), None)
+        if prior:
+            del wishes[prior]
+        wishes[name] = int(number)
     reply = re.sub(SET_LINE, "", reply).strip()
     said = text.lower()
-    numbers = {int(number) for number in re.findall(r"\d+", said)}
-    numbers |= {NUMBER_WORDS[word] for word in re.findall("[a-z]+|[^a-z]", said) if word in NUMBER_WORDS}
+    numbers = spoken_numbers(said)
     with changing:
         bot = load(BOT)
         known = {person["name"].lower(): person["pros"] for person in bot["people"].values()}
@@ -1242,9 +1397,12 @@ def follow_agent(reply, text, private):
     return reply.replace("SKIP", "").strip() if wishes else reply
 
 
-NUMBER_WORDS = {word: number for words in ("one two three four five six seven eight nine ten", "一 二 三 四 五 六 七 八 九 十")
-                for number, word in enumerate(words.split(), 1)} | {"两": 2}
-SET_LINE = re.compile(r"^[ \t>*-]*SET[ \t]+(.+?)[ \t]*[=:][ \t]*(\d+)[ \t.]*$", re.M)
+ENGLISH_NUMBERS = {word: number for number, word in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+CHINESE_NUMBERS = ({word: number for number, word in enumerate("零 一 二 三 四 五 六 七 八 九 十".split())}
+                   | {"两": 2, "二十": 20}
+                   | {f"十{word}": 10 + number for number, word in enumerate("一 二 三 四 五 六 七 八 九".split(), 1)})
+SET_LINE = re.compile(r"^[ \t>*`-]*SET[ \t]+(.+?)[ \t]*[=:][ \t]*(\d+)[ \t.`]*$", re.M)
 
 
 def agent_reply(chat, title, hidden, prompt, tools=False):
@@ -1282,12 +1440,17 @@ def agent_reply(chat, title, hidden, prompt, tools=False):
 
 
 def run_agent(command, folder, text):
+    extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          start_new_session=True) as agent:
+                          encoding="utf-8", **extra) as agent:
         try:
             out, notes = agent.communicate(text, timeout=AGENT_SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(agent.pid, signal.SIGKILL)  # With its helpers, which would keep a local model busy.
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(agent.pid)], capture_output=True)
+            else:
+                os.killpg(agent.pid, signal.SIGKILL)  # With its helpers, which would keep a local model busy.
+            agent.communicate()
             raise
     return agent.returncode, out, notes
 
@@ -1322,7 +1485,7 @@ def setup(plan=""):
     FOLDER.mkdir(exist_ok=True)
     newest = here.parent / "counter" / COUNTER.name
     if not RELEASE.exists():  # Everyone keeps the counter from before until the owner says yes to a new one.
-        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text()})
+        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text(encoding="utf-8")})
     if here != SCRIPT.resolve():
         shutil.copyfile(here, SCRIPT)
         shutil.copyfile(newest, COUNTER)

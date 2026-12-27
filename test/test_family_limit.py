@@ -82,12 +82,12 @@ class FamilyLimitTest(unittest.TestCase):
         self.home = Path(folder.name).resolve()  # A Mac's temporary folder is behind a link.
         self.folder = self.home / ".hermes/profiles/family-agent/family-limit"
         self.folder.parent.mkdir(parents=True)
-        (self.home / ".hermes/.env").write_text("TELEGRAM_BOT_TOKEN=8:own\nTELEGRAM_ALLOWED_USERS=\"9\"\n")
+        (self.home / ".hermes/.env").write_text("TELEGRAM_BOT_TOKEN=8:own\nTELEGRAM_ALLOWED_USERS=\"9\"\n", encoding="utf-8")
         self.command("hermes", 'echo "$@" >> "$HOME/hermes.log"\n[ "$3" = chat ] || exit 0\n'
                                '[ "$5" = --resume ] && [ -e "$HOME/deleted" ] && exit 1\ncat > "$HOME/question.txt"\n'
                                '[ "$5" = --resume ] && id="$6" || id="local-$(wc -l < "$HOME/hermes.log" | tr -d " ")"\n'
                                'printf "\\nsession_id: $id\\n" >&2\ncat "$HOME/reply.txt"')
-        self.command("agy", '[ "$*" = "--log-file /dev/null usage --json" ] && cat "$HOME/usage.json"')
+        self.command("agy", f'[ "$*" = "--log-file {os.devnull} usage --json" ] && cat "$HOME/usage.json"')
         self.quota(1, 1)
         web = self.web = ThreadingHTTPServer(("127.0.0.1", 0), Internet)
         web.token, web.updates, web.sent, web.other, web.blocked, web.relayed, web.files = "7:new", [], [], [], {}, [], {}
@@ -100,8 +100,11 @@ class FamilyLimitTest(unittest.TestCase):
     def command(self, name, body):
         path = self.home / ".local/bin" / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
         path.chmod(0o755)
+        if os.name == "nt":
+            sh = shutil.which("sh") or r"C:\Program Files\Git\bin\sh.exe"
+            path.with_suffix(".cmd").write_text(f'@echo off\r\n"{sh}" "%~dp0{name}" %*\r\n', encoding="utf-8")
 
     def quota(self, gemini, other):
         # The parts of "agy usage --json" (1.6.4) that matter here.
@@ -112,18 +115,28 @@ class FamilyLimitTest(unittest.TestCase):
             {"buckets": [
                 {"id": "3p-weekly", "remaining_fraction": other, "reset_time": RESET},
                 {"id": "3p-5h", "disabled": True, "remaining_fraction": 1}]},
-        ]}}}))
+        ]}}}), encoding="utf-8")
 
     def run_python(self, *args, typed=""):
         result = subprocess.run([sys.executable, *args], env=self.env(), input=typed, cwd=PROJECT,
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, encoding="utf-8")
         self.assertNotIn("Traceback", result.stderr)
         return result
 
     def env(self):
         url = f"http://127.0.0.1:{self.web.server_port}"
-        return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
-                "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url, "FAMILY_LIMIT_CHECK_SECONDS": "9999"}
+        base = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
+                "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url, "FAMILY_LIMIT_CHECK_SECONDS": "9999",
+                "PYTHONUTF8": "1"}
+        if os.name == "nt":
+            git_bins = r"C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin"
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            base.update(USERPROFILE=str(self.home), SystemRoot=sys_root,
+                        COMSPEC=os.environ.get("COMSPEC", rf"{sys_root}\System32\cmd.exe"),
+                        PATHEXT=os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                        TEMP=os.environ.get("TEMP", str(self.home)), TMP=os.environ.get("TMP", str(self.home)),
+                        PATH=f"{git_bins};{sys_root}\\System32;{sys_root}")
+        return base
 
     def setup_bot(self, token=""):
         return self.run_python("family_limit.py", "setup", typed=token + "\n")
@@ -152,7 +165,7 @@ class FamilyLimitTest(unittest.TestCase):
     def start_bot(self):
         self.assertIn("The family bot is running", self.setup_bot("7:new").stdout)
         service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"], env=self.env(),
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         self.addCleanup(service.stdout.close)
         self.addCleanup(service.wait)
         self.addCleanup(service.kill)
@@ -231,10 +244,12 @@ class FamilyLimitTest(unittest.TestCase):
         out = self.setup_bot("7:new").stdout
         self.assertIn("Open https://t.me/Family_bot", out)
         self.assertNotIn("7:new", out)
-        self.assertEqual((self.folder / "bot.json").stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual((self.folder / "bot.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual({p.name for p in self.folder.iterdir()}, {"family_limit.py", "family-counter.js", "bot.json",
                                                                        "update-key.pem", "release.json"})
-        self.assertEqual((self.folder / "update-key.pem").stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual((self.folder / "update-key.pem").stat().st_mode & 0o777, 0o600)
         in_groups = [b["commands"] for m, b in self.web.other if b.get("scope") == {"type": "all_group_chats"}]
         self.assertEqual([c["command"] for c in in_groups[0]], ["usage"])
 
@@ -427,7 +442,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.say(OWNER, "/counter")
         file, steps = self.answers(2)
         self.assertEqual(file, (OWNER, "the counter"))
-        self.assertIn("ELECTRON_RUN_AS_NODE=1 ", steps[1])
+        self.assertIn("ELECTRON_RUN_AS_NODE=1", steps[1])
         for number in range(16):
             ask(f"/add {'Long name ' * 3}{chr(65 + number)} 1")
         self.say(OWNER, "/usage")
@@ -863,8 +878,9 @@ class FamilyLimitTest(unittest.TestCase):
         self.run_python("-c", "import family_limit as f\nf.AGENT_SECONDS = 1\n"
                               "try: f.agent_reply('1', 'Sam', True, 'hello')\nexcept f.subprocess.TimeoutExpired: pass\nelse: 1 / 0")
         time.sleep(0.2)
-        helper = subprocess.run(["ps", "-o", "stat=", "-p", (self.home / "helper").read_text().strip()], capture_output=True, text=True)
-        self.assertIn(helper.stdout.strip()[:1], ("", "Z"))
+        if os.name != "nt":
+            helper = subprocess.run(["ps", "-o", "stat=", "-p", (self.home / "helper").read_text().strip()], capture_output=True, text=True)
+            self.assertIn(helper.stdout.strip()[:1], ("", "Z"))
         self.web.updates.append({"update_id": len(self.web.updates) + 1, "my_chat_member": {
             "chat": {"id": GROUP, "type": "supergroup"}, "from": {"id": 1}, "new_chat_member": {"status": "left"}}})
         self.say(GROUP, "/usage", sender=1)
@@ -953,20 +969,34 @@ class FamilyLimitTest(unittest.TestCase):
         self.hooks.parent.mkdir(parents=True)
         self.hooks.write_text('{"mine": {"Stop": []}}')
         self.program = home / "family-counter.js"
-        self.program.write_text(self.web.files[1])
+        self.program.write_text(self.web.files[1], encoding="utf-8")
         # Node often sits behind a link that stays the same when Node is updated.
         (home / "bin").mkdir()
-        (home / "bin/node").symlink_to(shutil.which("node"))
-        # On a Mac, the test must not touch the real hourly check.
-        (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
-        (home / "bin/launchctl").chmod(0o755)
-        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "300",
-                        "FAMILY_COUNTER_IDLE_MS": "0"}
+        if os.name == "nt":
+            self.node_bin = shutil.which("node")
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            self.sam_env = {"HOME": str(home), "USERPROFILE": str(home),
+                            "LOCALAPPDATA": str(home / "AppData/Local"),
+                            "SystemRoot": sys_root,
+                            "COMSPEC": os.environ.get("COMSPEC", rf"{sys_root}\System32\cmd.exe"),
+                            "PATHEXT": os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                            "TEMP": os.environ.get("TEMP", str(home)), "TMP": os.environ.get("TMP", str(home)),
+                            "PATH": f"{home / 'bin'};{Path(self.node_bin).parent};{sys_root}\\System32;{sys_root}",
+                            "FAMILY_COUNTER_TEST": str(home / "schtasks.log"),
+                            "FAMILY_COUNTER_BATCH_MS": "300", "FAMILY_COUNTER_IDLE_MS": "0"}
+        else:
+            self.node_bin = f"{home}/bin/node"
+            (home / "bin/node").symlink_to(shutil.which("node"))
+            # On a Mac, the test must not touch the real hourly check.
+            (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
+            (home / "bin/launchctl").chmod(0o755)
+            self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "300",
+                            "FAMILY_COUNTER_IDLE_MS": "0"}
         self.assertIn("Done. Restart Antigravity", self.node(self.program))
         self.installed = home / ".family-counter/family-counter.js"
 
     def node(self, *args):
-        result = subprocess.run([f"{self.sam}/bin/node", *map(str, args)], env=self.sam_env, capture_output=True, text=True)
+        result = subprocess.run([self.node_bin, *map(str, args)], env=self.sam_env, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -1007,7 +1037,11 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(found["mine"], {"Stop": []})
         self.assertEqual(set(found["family-counter"]), {"PreInvocation", "PostInvocation", "Stop"})
         command = found["family-counter"]["PreInvocation"][0]["command"]
-        self.assertTrue(command.startswith(f'"{self.sam}/bin/node" '), command)
+        if os.name == "nt":
+            self.assertIn("run.cmd", command)
+            self.assertIn("/Create /F /TN family-counter", (self.sam / "schtasks.log").read_text(encoding="utf-8"))
+        else:
+            self.assertTrue(command.startswith(f'"{self.sam}/bin/node" '), command)
         chat = self.sam / "transcript_full.jsonl"
 
         def hook(event, model="gemini-4-pro", **more):
@@ -1141,8 +1175,9 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.closed = False
         self.assertEqual(check(), [("broken", 0)])
         self.assertNotIn("secret", str(self.web.relayed))
+        expected_system = "Mac" if sys.platform == "darwin" else "Windows" if os.name == "nt" else "Linux"
         self.assertEqual({(report["system"], report["version"] > 1, len(report["computer"])) for report in self.reports()},
-                         {("Mac" if sys.platform == "darwin" else "Linux", True, 8)})
+                         {(expected_system, True, 8)})
         self.check()
         self.assertRegex(self.answers(1)[0][1], r"^Sam's counter \(\w+\) has a problem since .*\. Antigravity worked there, but")
 
@@ -1245,6 +1280,222 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual([chat for chat, _ in sent], [2, 2, OWNER])
         self.assertIn("I sent the file with the steps to Kim.", sent[2][1])
         self.assertTrue(self.web.files[2].endswith("// newest\n"))
+
+    def test_counter_accuracy_and_real_transcripts(self):
+        self.install_counter()
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(product / "conversations/real.db")) as base:
+            base.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+            base.executemany("INSERT INTO gen_metadata VALUES (?, 'x', 1)", [[0], [1]])
+            base.commit()
+        logs = product / "brain/real/.system_generated/logs"
+        logs.mkdir(parents=True)
+        compact = logs / "transcript.jsonl"
+        full = logs / "transcript_full.jsonl"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+
+        # Pre-setup token row, a model step, and a tool step whose nested args mention "input_tokens".
+        step0 = {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": old_iso,
+                 "model": "gemini-4-carbon-high", "input_tokens": 9999, "cache_read_tokens": 0, "output_tokens": 99}
+        step1 = {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+                 "model": "gemini-4-carbon-high", "input_tokens": 1200, "cache_read_tokens": 400, "output_tokens": 80}
+        step2_compact = {"step_index": 2, "type": "GENERIC", "created_at": now_iso,
+                         "tool_calls": [{"name": "check", "args": {"input_tokens": 55555}}], "content": "short"}
+        step2_full = {**step2_compact, "content": "x" * 20000}
+        compact.write_text("\n".join(map(json.dumps, [step0, step1, step2_compact])) + "\n", encoding="utf-8")
+        full.write_text("\n".join(map(json.dumps, [step0, step1, step2_full])) + "\n", encoding="utf-8")
+
+        # Live hook passes transcript.jsonl; hourly check inspects transcript_full.jsonl (much larger in bytes).
+        self.assertEqual(self.hook("PostInvocation", compact, model="auto", conversationId="real"), {})
+        self.assertEqual(self.wait_for(1), [["gemini-4-carbon-high", 1, 1200, 400, 80]])
+        self.assertEqual(self.reports()[-1]["state"], "ok")
+        before_reports = len(self.reports())
+        self.node(self.installed, "check")
+        self.assertEqual(self.reports()[before_reports:], [], "no missed work and state stays ok")
+        self.assertEqual(sum(row[2] for r in self.reports() for row in r["use"]), 1, "no double count across compact/full")
+
+        # Even if transcript.jsonl shrinks due to compaction, old steps are never re-counted and new steps count once.
+        step3 = {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+                 "model": "Orchestrator (Neon)", "input_tokens": 800, "cache_read_tokens": 0, "output_tokens": 50}
+        compact.write_text("\n".join(map(json.dumps, [step0, step1, {"step_index": 2, "content": ""}, step3])) + "\n",
+                           encoding="utf-8")
+        full.write_text("\n".join(map(json.dumps, [step0, step1, step2_full, step3])) + "\n", encoding="utf-8")
+        self.assertEqual(self.hook("PostInvocation", compact, model="auto", conversationId="real"), {})
+        self.assertEqual(self.wait_for(2), [["Orchestrator (Neon)", 1, 800, 0, 50], ["gemini-4-carbon-high", 1, 1200, 400, 80]])
+
+        # When Gemini reaches 100%, the next send fetches the pause; "auto" and "Orchestrator (Neon)" pause, Claude does not.
+        self.settle(0.85, 1)
+        self.answers(3)
+        legacy = self.sam / "legacy.jsonl"
+        legacy.write_text(json.dumps(step0) + "\n" + json.dumps({"step_index": 1, "created_at": now_iso, "content": "hi"}) + "\n",
+                          encoding="utf-8")
+        self.assertEqual(self.hook("PostInvocation", legacy, model="auto", conversationId="legacy"), {})
+        self.assertEqual(len(self.wait_for(3)), 3)
+        self.assertEqual(self.hook("PreInvocation", compact, model="auto", conversationId="p1",
+                                   rootConversationId="p1")["terminationBehavior"], "terminate")
+        self.assertEqual(self.hook("PreInvocation", compact, model="Orchestrator (Neon)", conversationId="p2",
+                                   rootConversationId="p2")["terminationBehavior"], "terminate")
+        self.assertEqual(self.hook("PreInvocation", compact, model="auto", conversationId="sub",
+                                   rootConversationId="p1"), {}, "running subagent helpers may finish")
+        self.assertEqual(self.hook("PreInvocation", compact, model="claude-opus-5", conversationId="p3",
+                                   rootConversationId="p3"), {})
+
+    def test_sequential_family_shares_and_week_boundaries(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.add("Kim", 5, 2)
+
+        # Sam works heavily; 4 minutes later (< LAG=600s) Kim works twice. Sam must not pay for Kim's drops.
+        self.report(1, [0, "gemini-4-pro", 10, 100000, 0, 0])
+        self.check(0.95, 1)
+        self.later(240)
+        self.report(2, [0, "gemini-4-pro", 1, 10000, 0, 0])
+        self.check(0.945, 1)
+        self.later(180)
+        self.report(2, [0, "gemini-4-pro", 1, 10000, 0, 0])
+        self.settle(0.94, 1)
+        self.web.sent.clear()
+
+        self.say(1, "/usage")
+        self.say(2, "/usage")
+        sam_reply, kim_reply = self.answers(2)
+        self.assertIn("Gemini: 1 of 5 Pros used (20%)", sam_reply[1])
+        self.assertIn("Gemini: 0.2 of 5 Pros used (4%)", kim_reply[1])
+
+        # After Google gives some quota back (>2%), "New, waits for the counters" still shows exact waiting drops.
+        self.later(1000)
+        self.check(0.97, 1)
+        self.check(0.95, 1)
+        self.say(OWNER, "/usage")
+        self.assertIn("- New, waits for the counters: 0.4 Pros", self.answers(1)[0][1])
+
+        # Weekly reset with single-reading checks does not revert to Week 1's higher reading or wipe Week 2's tokens.
+        self.later(1000)
+        self.end_week(60)
+        self.report(1, [30, "gemini-4-pro", 1, 99000, 0, 0])  # Late offline report from Week 1 (30 min before reset).
+        self.report(2, [0, "Orchestrator (Neon)", 1, 20000, 0, 0])  # Fresh report in Week 2.
+        self.quota(1.0, 1.0)
+        self.check(times=1)
+        self.quota(0.90, 1.0)
+        for _ in range(6):
+            self.check(times=1)
+        self.later(800)
+        self.check(times=1)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        owner_view = self.answers(1)[0][1]
+        self.assertIn("- Kim: 2 of 5 Pros (40%)", owner_view)
+        self.assertIn("Orchestrator (Neon): 1 request, 20,000 new", owner_view)
+        self.assertNotIn("99,000 new", owner_view)
+
+    def test_round_two_reliability_and_edge_cases(self):
+        # .env with export and inline # comments works in setup, including a plan file in a new subfolder.
+        (self.home / ".hermes/.env").write_text(
+            "export TELEGRAM_BOT_TOKEN=8:own # personal hermes\n"
+            "export TELEGRAM_ALLOWED_USERS=9, 10 # owner first\n", encoding="utf-8")
+        custom_plan = self.home / "nested/plans/family-plan.md"
+        self.assertIn("The family bot is running", self.run_python("family_limit.py", "setup", str(custom_plan), typed="7:new\n").stdout)
+        service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"], env=self.env(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        self.addCleanup(service.stdout.close)
+        self.addCleanup(service.wait)
+        self.addCleanup(service.kill)
+        self.answers(1)
+
+        # Chinese punctuation, /pause@bot, and case-insensitive duplicate names in one command work cleanly.
+        self.say(OWNER, "/add Sam 3，sam 5、小明 2，")
+        reply = self.answers(1)[0][1]
+        self.assertIn("sam has 5 Pros", reply)
+        self.assertIn("小明 has 2 Pros", reply)
+        self.assertIn("7 of 20 Pros given out.", reply)
+        self.say(OWNER, "/pause@Family_bot off")
+        self.assertIn("Nobody is paused at 100%", self.answers(1)[0][1])
+
+        # Group natural-language SET supports Chinese teens ("十二" = 12) and backticked SET lines, rejecting partial digit matches.
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "my_chat_member": {
+            "chat": {"id": GROUP, "type": "supergroup", "title": "family"}, "from": {"id": OWNER},
+            "new_chat_member": {"status": "administrator"}}})
+        self.answers(2)
+        (self.home / "reply.txt").write_text("好的\n`SET 小明 = 2`")
+        self.say(GROUP, "给 小明 十二 个 Pro", sender=OWNER)
+        self.assertIn("I changed nothing", self.answers(1)[0][1], "十二 is 12, not 2 or 10")
+        (self.home / "reply.txt").write_text("好的\n`SET 小明 = 12`")
+        self.say(GROUP, "给 小明 十二 个 Pro", sender=OWNER)
+        self.assertIn("小明 has 12 Pros", self.answers(1)[0][1])
+
+        # Long messages split cleanly on line boundaries without slicing invite links in half.
+        self.say(OWNER, "/remove 小明")
+        self.answers(1)
+        for idx in range(14):
+            self.say(OWNER, f"/add {'MemberName ' * 3}{chr(65 + idx)} 1")
+            self.answers(2)
+        self.say(OWNER, "/add 小明 1")
+        self.answers(2)
+        self.say(OWNER, "/usage")
+        combined_chunks = [text for _, text in self.answers(2)]
+        self.assertTrue(all(len(part) <= 4000 for part in combined_chunks))
+        for part in combined_chunks:
+            for line in part.splitlines():
+                if "has not joined yet" in line:
+                    self.assertRegex(line, r"https://t\.me/Family_bot\?start=\S{10,}")
+
+        # Expired callback_query (HTTP 400 on answerCallbackQuery) still processes the user's button tap.
+        self.web.members.append(55)
+        self.say(55, "/start join")
+        self.answers(1)
+        choice = next(b["callback_data"] for b in self.web.buttons if b["text"] == "小明")
+        orig_do_post = Internet.do_POST
+
+        def fail_callback_ack(handler):
+            if handler.path.endswith("/answerCallbackQuery"):
+                length = int(handler.headers["Content-Length"])
+                handler.rfile.read(length)
+                return handler.reply(400, '{"ok": false, "description": "Bad Request: query is too old"}')
+            return orig_do_post(handler)
+
+        Internet.do_POST = fail_callback_ack
+        try:
+            self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
+                "id": "expired", "from": {"id": 55, "first_name": "Ming"}, "data": choice}})
+            joined = self.answers(4)
+            self.assertEqual([chat for chat, _ in joined], [55, 55, 55, OWNER])
+        finally:
+            Internet.do_POST = orig_do_post
+
+        # Quota empty -> rebate -> quota empty again notifies members both times.
+        self.check(0, 1)
+        self.assertTrue(any("nothing left in the family plan" in text for chat, text in self.answers(3) if chat == 55))
+        self.check(0.15, 1)
+        self.web.sent.clear()
+        self.check(0, 1)
+        self.assertTrue(any("nothing left in the family plan" in text for chat, text in self.answers(3) if chat == 55))
+
+        # On Windows, verify WINDOWS_LINE setup and "remove" after the last $f in real PowerShell.
+        if os.name == "nt":
+            import family_limit
+            win_home = self.home / "win_member"
+            tg_dl = win_home / "Downloads/Telegram Desktop"
+            tg_dl.mkdir(parents=True)
+            (tg_dl / "family-counter (1).js").write_text(self.web.files[55], encoding="utf-8")
+            line = family_limit.WINDOWS_LINE.replace(
+                "$d = try { (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch {}; ",
+                "$d = ''; ")
+            ps_env = {**self.env(), "HOME": str(win_home), "USERPROFILE": str(win_home),
+                      "LOCALAPPDATA": str(win_home / "AppData/Local"),
+                      "ProgramFiles": str(win_home / "Program Files"),
+                      "FAMILY_COUNTER_TEST": str(win_home / "schtasks.log"),
+                      "PATH": f"{Path(shutil.which('node')).parent};{self.env()['PATH']}"}
+            installed_out = subprocess.run(["powershell", "-NoProfile", "-Command", line],
+                                           env=ps_env, capture_output=True, text=True, encoding="utf-8")
+            self.assertIn("Done. Restart Antigravity", installed_out.stdout, installed_out.stderr)
+            self.assertTrue((win_home / ".family-counter/family-counter.js").exists())
+            remove_line = re.sub(r"(\$f)(?!.*\$f)", r"\1 remove", line)
+            removed_out = subprocess.run(["powershell", "-NoProfile", "-Command", remove_line],
+                                         env=ps_env, capture_output=True, text=True, encoding="utf-8")
+            self.assertIn("Removed. Restart Antigravity", removed_out.stdout, removed_out.stderr)
+            self.assertFalse((win_home / ".family-counter").exists())
 
 
 if __name__ == "__main__":
