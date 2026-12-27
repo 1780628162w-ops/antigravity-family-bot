@@ -69,9 +69,11 @@ SETTLE = 780  # Seconds until every counter has reported. They send every 3 minu
 UNKNOWN = 2 * 3600  # Seconds until use without a report counts as unknown. The counters look every hour for use that they missed.
 LAG = 600  # Seconds that Google may take to show a request in the quota.
 DAY = 86400
+MODELS = 20  # Different models of one person in a week that get a line of their own.
 AGAIN = DAY / 4  # Seconds between two copies of a pause or an update, because the relay forgets after 12 hours.
 CACHED, OUTPUT = 0.1, 6  # What these tokens cost next to an input token, as in Google's prices for Gemini Pro.
 UNMEASURED = 10000  # The tokens of a request without numbers.
+ROUNDING = 0.015  # Google can show a small use later, together with the next one. A bigger drop is new use.
 LEARNED = 0.01  # The part of the plan that a model must have used before its learned cost counts.
 PLAN = f"""# Our Antigravity family plan
 
@@ -84,16 +86,17 @@ file every minute, and puts a Join button in the group for new people.
 """
 AGENT_RULES = """[Rules for this Telegram chat: You have no tools here, so never say that you opened, ran, sent, checked or \
 changed anything. A message that doesn't start with "Telegram message from" was typed in the Hermes app: say at once that \
-nothing can be changed from there, and that the owner can write it to the bot in Telegram. Answer briefly, in plain text and in the language of the message. If someone asks about the plan, copy \
-the newest numbers and don't work out others.]"""
+nothing can be changed from there, and that the owner can write it to the bot in Telegram. Answer briefly, in plain text and in \
+the language of the message. If someone asks about the plan, copy the newest numbers and don't work out others.]"""
 GROUP_RULE = """[Nobody wrote this to you directly. Answer it if you can help, such as with a question to everyone or \
 anything about Antigravity or the plan. If people are just talking to each other, reply only: SKIP]"""
 OWNER_RULE = """[The owner of the plan wrote this. If they ask you to change who has how many Pros, end your answer with one line \
 for each person who changes: SET name = whole number, or SET name = 0 to take someone out. Use the names of the plan as they \
 are written there. The bot checks these lines, changes the plan and writes the result below your answer, so don't say that it \
 is done, and don't send the owner to a command. Without such a wish, write no SET line. The plan now: {plan}]"""
-OTHERS_RULE = """[These are all the numbers you have here. You can't see what others have used, or if they have a counter and if it works. \
-If someone asks, say that only the owner can see that.]"""
+OTHERS_RULE = """[These are all the numbers you have here, and {name} is the only person in them. The plan also has other people, who \
+are called: {others}. You can't see what they have used, or if they have a counter and if it works. If {name} asks about one of \
+them, say that only the owner can see that, with /usage, and don't answer with {name}'s own numbers or counter.]"""
 PROBLEMS = {  # What a counter finds when it checks itself.
     "missed": "Antigravity doesn't run the counter there. The use is still counted, but up to an hour late, and pausing doesn't work. "
               "Restarting Antigravity on that computer can help.",
@@ -116,7 +119,10 @@ def save(path, data):
     draft = path.with_suffix(".new")
     draft.unlink(missing_ok=True)
     draft.touch(mode=0o600)
-    draft.write_text(json.dumps(data))
+    with draft.open("w") as file:
+        file.write(json.dumps(data))
+        file.flush()
+        os.fsync(file.fileno())  # A power cut must not leave an empty file.
     draft.replace(path)
 
 
@@ -125,8 +131,8 @@ def hermes_setting(name):
     env = HERMES / ".env"
     for line in env.read_text().splitlines() if env.exists() else []:
         key, _, value = line.partition("=")
-        if key.strip() == name:
-            return value.strip().strip("\"'").replace(" ", "")
+        if key.replace("export ", "", 1).strip() == name:
+            return re.sub(r"\s#.*", "", value).strip().strip("\"'").replace(" ", "")
     return ""
 
 
@@ -151,7 +157,7 @@ def read_quota():
     if result.returncode:
         raise RuntimeError("agy could not read the quota")
     return [
-        (QUOTAS[bucket["id"]], bucket["remaining_fraction"], bucket["reset_time"])
+        (QUOTAS[bucket["id"]], bucket.get("remaining_fraction"), bucket["reset_time"])
         for group in json.loads(result.stdout)["command"]["data"]["groups"]
         for bucket in group["buckets"]
         if bucket["id"] in QUOTAS and not bucket.get("disabled")
@@ -206,7 +212,12 @@ def steady(readings, recent):
     """
     highest = []
     for name, left, reset in readings:
-        last = recent[name] = [*recent.get(name, []), [time.time(), left, reset]][-5:]
+        last = recent.get(name, [])
+        if left is None:  # Google can leave out the number when nothing is left.
+            if not last or last[-1][1] > 0.05:
+                continue
+            left = 0
+        last = recent[name] = [*last, [time.time(), left, reset]][-5:]
         at, left, reset = max(last, key=lambda reading: reading[1])
         highest.append((name, left, reset, at))
     return highest
@@ -238,6 +249,7 @@ def check():
     # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
     usage_file(bot).write_text(
         f"Written by the family bot at {time.strftime('%a %-d %b, %-I:%M %p')}. Don't edit.\n\n{overview(bot, links=False)}\n")
+    usage_file(bot).chmod(0o600)
 
 
 def usage_file(bot):
@@ -251,11 +263,16 @@ def deliver(bot, use):
         save(USE, use)
 
 
+def parts_of(text):
+    """Telegram takes up to 4096 letters in a message. This cuts between the lines, so that links stay whole."""
+    return re.findall(r"(?s)\S.{0,3999}(?=\n|$)|\S.{0,3999}", text)
+
+
 def send(bot, chat, text):
     """False if it is worth trying again later."""
     try:
-        for start in range(0, len(text), 4000):  # Telegram's limit is 4096.
-            telegram(bot["token"], "sendMessage", chat_id=chat, text=text[start:start + 4000])
+        for part in parts_of(text):
+            telegram(bot["token"], "sendMessage", chat_id=chat, text=part)
     except urllib.error.HTTPError as error:
         return error.code in (400, 403)  # They have not started the bot, or have blocked it.
     except OFFLINE:
@@ -295,15 +312,20 @@ def collect(bot, use):
             report = json.loads(message["message"])
             note_computer(person, report, message["time"])
             for minutes_ago, model, *numbers in report["use"]:
-                model = plain(model)
+                model = model_name(model)
                 count, new, cached, output = (min(10 ** 9, max(0, int(number))) for number in numbers[:4])
                 known = str(numbers[4])[:8] if len(numbers) > 4 else None
                 if known and any(known in request[4:] for request in person["requests"]):
                     continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
-                quota = "Gemini" if "gemini" in model.lower() else "Claude and GPT"
-                person["requests"].append([message["time"] - 60 * max(0, int(minutes_ago)), quota, model, size, known])
+                quota = "Gemini" if "gemini" in model else "Claude and GPT"
+                when = message["time"] - 60 * max(0, int(minutes_ago))
+                person["requests"].append([when, quota, model, size, known])
+                if when < use.get("quotas", {}).get(quota, {}).get("since", 0) - 60:
+                    continue  # From the week before.
                 week = person.setdefault("tokens", {}).setdefault(quota, {})
+                if model not in week and len(week) >= MODELS:
+                    model = "other"
                 week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), (count, new, cached, output))]
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass  # Not from a counter.
@@ -311,8 +333,16 @@ def collect(bot, use):
 
 
 def plain(name):
-    """The name of a model or a group. Others can choose it and the agent reads it, so it must not look like instructions."""
+    """The name of a group. Others can choose it and the agent reads it, so it must not look like instructions."""
     return re.sub(r"[^\w .()-]", "", name)[:40]
+
+
+def model_name(text):
+    """A model like "gemini-4-pro-high". The agent reads this too, and someone could send whole sentences in its place."""
+    name = re.sub(r"[^a-z0-9.]+", "-", str(text).lower()).strip("-")
+    if re.fullmatch(r"(gemini|claude|gpt)(-[a-z0-9.]{1,12}){0,5}", name):
+        return name
+    return "other-gemini" if "gemini" in name else "other"
 
 
 def note_computer(person, report, when):
@@ -390,8 +420,8 @@ def split(readings, use):
             if drop[1] <= now - SETTLE:
                 charge(sums, drop, name, quota["since"], use)
         quota["unknown"], use["costs"][name] = sums["unknown"], sums["costs"]
-        for code, part in sums["used"].items():
-            people[code]["used"][name] = part
+        for code, person in people.items():
+            person["used"][name] = sums["used"].get(code, 0)
 
 
 def charge(sums, drop, name, since, use):
@@ -400,29 +430,39 @@ def charge(sums, drop, name, since, use):
     A drop waits until every counter has reported. If none reports any use, it becomes Unknown after 2 hours.
     """
     begin, end, part = drop
-    # It can hold use since the drop before it, and some of Google's delay. The counters round up to whole minutes.
-    first = max(min(begin - LAG, sums["until"] + 1), since - 60)
-    rows = [(code, model, size, when > sums["until"]) for code, person in use["people"].items()
-            for when, quota, model, size, *_ in person["requests"] if quota == name and first <= when <= end]
+    first = begin - LAG
+    if part <= ROUNDING:
+        first = min(first, sums["until"] + 1)  # It can also hold the small use since the drop before it.
+    first = max(first, since - 60)  # The counters round up to whole minutes.
+    rows = [(number or f"{code} {when:.0f} {model}", code, model, size, when > sums["until"])
+            for code, person in use["people"].items() for when, quota, model, size, number in person["requests"]
+            if quota == name and first <= when <= end]
     forgotten = begin < use.get("deaf", 0) < end
     if not rows or forgotten:
         if forgotten or end <= time.time() - UNKNOWN:
             sums["unknown"] += part
+            sums["until"] = max(sums["until"], end)  # The use of that time must not count for a later drop.
         return
-    costs = [token_cost(sums["costs"], model) * size for _, model, size, _ in rows]
-    for (code, *_), cost in zip(rows, costs):
-        sums["used"][code] = sums["used"].get(code, 0) + part * cost / sum(costs)
-    expected = sum(cost for (*_, new), cost in zip(rows, costs) if new) or sum(costs)
-    strange = any(used >= LEARNED for used, _ in sums["costs"].values()) and part > 4 * expected
-    if len({(code, model) for code, model, *_ in rows}) == 1 and not strange:
-        # One person worked with only one model, so this is what it really costs. In a strange drop, someone without a
-        # counter worked too.
-        model = rows[0][1]
+    costs = [token_cost(sums["costs"], model) * size for _, _, model, size, _ in rows]
+    # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
+    taken = [sums.get("taken", {}).get(key, 0) for key, *_ in rows]
+    scale = (sum(taken) + part) / sum(costs)
+    left = [max(0, cost * scale - before) for cost, before in zip(costs, taken)]
+    sums["taken"] = {}
+    for (key, code, *_), open_cost, before in zip(rows, left, taken):
+        share = part * open_cost / sum(left)
+        sums["used"][code] = sums["used"].get(code, 0) + share
+        sums["taken"][key] = before + share
+    if len({(code, model) for _, code, model, *_ in rows}) == 1:
+        # One person worked with only one model, so this is what it really costs.
+        model = rows[0][2]
         used, size = sums["costs"].get(model, [0, 0])
+        if used >= LEARNED:  # If it is much more than expected, someone without a counter worked too.
+            part = min(part, 4 * (sum(cost for (*_, new), cost in zip(rows, costs) if new) or sum(costs)))
         if used > 0.2:
             used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
         # A drop can come in parts. The tokens of a request count once.
-        sums["costs"][model] = [used + part, size + sum(size for _, _, size, new in rows if new)]
+        sums["costs"][model] = [used + part, size + sum(size for *_, size, new in rows if new)]
     sums["until"] = max(sums["until"], end)
 
 
@@ -773,16 +813,20 @@ def post_join_button(bot, new):
     return done
 
 
+def start_plan(bot):
+    if not Path(bot["plan"]).exists():
+        people = "".join(f"- {person['name']}: {person['pros']}\n" for person in bot["people"].values())
+        Path(bot["plan"]).write_text(PLAN + people)
+
+
 def watch_plan():
     """Follows changes in the plan file, and tells the owner."""
     bot, before = load(BOT), load(BOT)
-    file = Path(bot["plan"])
-    if not file.exists():
-        file.write_text(PLAN + "".join(f"- {person['name']}: {person['pros']}\n" for person in bot["people"].values()))
-    if time.time() - file.stat().st_mtime < 20:
-        return  # Someone may still be writing.
-    new = []
+    file, new = Path(bot["plan"]), []
     try:
+        start_plan(bot)
+        if time.time() - file.stat().st_mtime < 20:
+            return  # Someone may still be writing.
         new = follow_plan(bot)
         news = "The plan file has changed.\n\n" + overview(bot) if bot["people"] != before["people"] else ""
     except (OSError, ValueError) as error:
@@ -874,7 +918,8 @@ def member(change):
     if status != "administrator" or group not in bot["groups"]:
         bot["reads"] = [other for other in reads if other != group]
     elif group not in reads and send(bot, chat["id"], "I can see every message here now, and I answer when I can help. "
-                                                      "The messages are kept on the family's computer, where the AI runs."):
+                                                      "They are kept on the computer of the plan's owner and go to the AI "
+                                                      "that the owner uses."):
         reads.append(group)
     save(BOT, bot)
 
@@ -894,7 +939,11 @@ def answer(message):
         bot["owner_name"] = sender.get("first_name")
         save(BOT, bot)
     text = (message.get("text") or message.get("caption") or "").strip()
-    if message["chat"]["type"] == "private":
+    private = message["chat"]["type"] == "private"
+    if "forward_origin" in message:  # Someone else wrote it, so it must not change anything in the name of the one who forwards it.
+        if private and any(sender.get("id") in (bot["owner"], person["chat"]) for person in bot["people"].values()):
+            say(bot, message["chat"]["id"], "I don't read forwarded messages. Please write to me yourself.")
+    elif private:
         answer_person(bot, message, text)
     elif message["chat"]["type"] in ("group", "supergroup"):
         answer_group(bot, message, text)
@@ -934,8 +983,8 @@ def join(bot, chat, code):
     person = bot["people"][code]
     person.update(chat=chat, invite="")
     save(BOT, bot)
-    say(bot, chat, share_text(load(USE), code, person) + "\n\nYou can also ask me anything here. An AI on the family's "
-                                                         "computer answers, and the chat is kept there.")
+    say(bot, chat, share_text(load(USE), code, person) + "\n\nYou can also ask me anything here. The AI of the "
+                                                         "plan's owner answers, and the chat is kept on their computer.")
     send_counter(bot, chat, code)
 
 
@@ -955,7 +1004,10 @@ def offer_names(bot, chat):
 def press(query):
     """Someone tapped a button of the bot."""
     bot, sender, data = load(BOT), query["from"], query.get("data", "")
-    telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
+    try:
+        telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
+    except urllib.error.HTTPError:
+        pass  # The tap is old, because the bot was off. It still counts.
     if not data.startswith("release "):
         choose_name(bot, sender, data)
     elif sender["id"] == bot["owner"]:
@@ -1036,8 +1088,8 @@ def answer_group(bot, message, text):
 
 
 def say(bot, chat, words, reply_to=None):
-    for start in range(0, len(words), 4000):  # Telegram's limit is 4096.
-        telegram(bot["token"], "sendMessage", chat_id=chat, text=words[start:start + 4000],
+    for part in parts_of(words):
+        telegram(bot["token"], "sendMessage", chat_id=chat, text=part,
                  link_preview_options={"is_disabled": True},
                  **({"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}} if reply_to else {}))
 
@@ -1045,14 +1097,14 @@ def say(bot, chat, words, reply_to=None):
 def owner_command(bot, text):
     """Answers /pause, /add and /remove, and shows the plan for anything else. One message can hold several /add and /remove."""
     word, _, rest = text.lower().partition(" ")
-    if word == "/pause" and rest.strip() in ("on", "off"):
+    if word.split("@")[0] == "/pause" and rest.strip() in ("on", "off"):
         bot["pausing"] = rest.strip() == "on"
         save(BOT, bot)
         return pause_text(bot) + " The counters hear about it in a few minutes."
     changes, known = {}, {person["name"].lower(): person["pros"] for person in bot["people"].values()}
     parts = re.split(r"(?:^|\s)/(add|remove)(?:@\w+)?(?=\s|$)", text, flags=re.I)[1:]
     for word, rest in zip(parts[::2], parts[1::2]):
-        for item in re.split(r"[,;\n\uff0c\u3001]+", rest.strip(" ,;\n")):
+        for item in re.split(r"[,;\n\uff0c\u3001]+", rest.strip(" ,;\n\uff0c\u3001")):
             name, number = re.fullmatch(r"(.*?)(?: (\d+) ?(?:pros?)?)?", " ".join(item.split()), re.I).groups()
             changes[name] = 0 if word.lower() == "remove" else int(number or known.get(name.lower(), 1))
             if word.lower() == "add" and not changes[name]:
@@ -1153,9 +1205,10 @@ MAC_LINE = ("f=\"$(find ~/Downloads -maxdepth 2 -name 'family-counter*.js' -prin
             "\"$(find /Applications -maxdepth 4 -path '*/Antigravity*.app/Contents/MacOS/*' | head -1)\" \"$f\"")
 WINDOWS_LINE = ("$d = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path; "  # It can be on another drive.
                 "$f = (gci $d -Depth 1 -fi family-counter*.js -ea 0 | sort LastWriteTime | select -l 1).FullName; "
-                "if (!$f) { 'Save family-counter.js in Downloads first.' } else { $env:ELECTRON_RUN_AS_NODE=1; "
-                "& (gci $env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe | select -f 1).FullName $f | Out-Host; "
-                "ri env:ELECTRON_RUN_AS_NODE }")
+                "$a = (gci \"$env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe\", "
+                "\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | select -f 1).FullName; "
+                "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$a) { 'Install Antigravity first.' } "
+                "else { $env:ELECTRON_RUN_AS_NODE=1; & $a $f | Out-Host; ri env:ELECTRON_RUN_AS_NODE }")
 
 
 # -------------------------------------------------------------------- Agent
@@ -1193,16 +1246,22 @@ def keep_asking():
             title = f"Telegram: {chat.get('title') or name}"
             hidden = chat["type"] == "private" and chat["id"] != bot["owner"]
             prompt = f"Telegram message from {name}:\n{text}\n\n[Numbers right now: {numbers}\n{pause_text(bot)}]"
-            owner = message.get("from", {}).get("id") == bot["owner"]
+            sender, people = message.get("from", {}).get("id"), bot["people"].values()
+            owner = sender == bot["owner"]
             if owner:
-                plan = ", ".join(f"{person['name']} = {person['pros']}" for person in bot["people"].values())
+                plan = ", ".join(f"{person['name']} = {person['pros']}" for person in people)
                 prompt += f"\n\n{OWNER_RULE.format(plan=plan or 'nobody yet')}"
             if chat["id"] != bot["owner"]:
-                prompt += f"\n\n{OTHERS_RULE}"
-            reply = agent_reply(str(chat["id"]), title, hidden, prompt if asked else f"{prompt}\n\n{GROUP_RULE}")
+                own = next((person["name"] for person in people if person["chat"] == sender), name)
+                others = ", ".join(person["name"] for person in people if person["chat"] != sender)
+                prompt += f"\n\n{OTHERS_RULE.format(name=own, others=others or 'nobody yet')}"
+            if not asked:
+                prompt += f"\n\n{GROUP_RULE}"
+            language = "Chinese" if re.search("[\u4e00-\u9fff]", text) else "the language of the message"
+            reply = agent_reply(str(chat["id"]), title, hidden, f"{prompt}\n\n[Write your answer in {language}.]")
             last_problem = None
             if owner:
-                reply = follow_agent(reply, text, chat["type"] == "private")
+                reply = follow_agent(reply, text)
             if not asked and "SKIP" in reply:
                 continue
         except Exception as error:
@@ -1216,35 +1275,42 @@ def keep_asking():
             last_problem = log(error, last_problem)
 
 
-def follow_agent(reply, text, private):
+def follow_agent(reply, text):
     """Changes the plan as the agent wrote it down for the owner, and puts the real result in its place."""
     wishes = {name: int(number) for name, number in re.findall(SET_LINE, reply)}
     reply = re.sub(SET_LINE, "", reply).strip()
+    if not wishes:
+        return reply
+    # The agent may be wrong or repeat an old wish, and in a group, it has also read what others wrote. So the owner's
+    # own words must hold each change: the number and the name, or no name at all, as in "everyone gets 2".
     said = text.lower()
-    numbers = {int(number) for number in re.findall(r"\d+", said)}
-    numbers |= {NUMBER_WORDS[word] for word in re.findall("[a-z]+|[^a-z]", said) if word in NUMBER_WORDS}
+    words = set(re.findall(r"[a-z0-9]+|[^\Wa-z0-9_]", said))
+    numbers = {int(word) for word in words if word.isdigit()} | {NUMBER_WORDS[word] for word in words if word in NUMBER_WORDS}
+    numbers |= {(DIGITS.find(tens) if tens else 1) * 10 + DIGITS.find(ones) if ten else DIGITS.find(tens or ones)
+                for tens, ten, ones in re.findall("([一二三四五六七八九]?)(十?)([一二三四五六七八九]?)", said.replace("两", "二")) if tens or ten or ones}
+    leaves = numbers & {0} or words & LEAVE_WORDS
     with changing:
         bot = load(BOT)
         known = {person["name"].lower(): person["pros"] for person in bot["people"].values()}
+        named = {name: any(part in words if part.isascii() else part in said
+                           for part in re.findall(r"[a-z0-9]+|[^\Wa-z0-9_]+", name)) or name in said
+                 for name in {*known, *map(str.lower, wishes)}}
         for name, number in wishes.items():
-            named = any(word in said for word in name.lower().split())
             # "Kim 3" and "1 more for Kim" both count.
-            counted = numbers & {number, abs(number - known.get(name.lower(), 0))}
-            # The agent may repeat an old wish. And in a group, it has also read what others wrote. So the owner's own words
-            # must hold the change. In private, "everyone gets 2" is enough.
-            if not (named and (counted or not number) if not private else named or counted):
+            counted = numbers & {number, abs(number - known.get(name.lower(), 0))} if number else leaves
+            if not counted or any(named.values()) and not named[name.lower()]:
                 return f"{reply}\n\nI changed nothing. Write each name and its number, like: give Sam 2 and Kim 1".strip()
         changes = {name: number for name, number in wishes.items() if known.get(name.lower(), 0) != number}
-        if changes:
-            reply += "\n\n" + change_plan(bot, changes)
-        elif wishes:
-            reply += "\n\nThe plan says that already."
-    return reply.replace("SKIP", "").strip() if wishes else reply
+        reply += "\n\n" + (change_plan(bot, changes) if changes else "The plan says that already.")
+    return reply.replace("SKIP", "").strip()
 
 
-NUMBER_WORDS = {word: number for words in ("one two three four five six seven eight nine ten", "一 二 三 四 五 六 七 八 九 十")
-                for number, word in enumerate(words.split(), 1)} | {"两": 2}
-SET_LINE = re.compile(r"^[ \t>*-]*SET[ \t]+(.+?)[ \t]*[=:][ \t]*(\d+)[ \t.]*$", re.M)
+LEAVE_WORDS = set("remove delete drop kick leave leaves out zero nothing none \u5220 \u79fb \u8e22 \u9000 \u96f6 \u8d70".split())
+NUMBER_WORDS = {word: number for number, word in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+    "twenty".split(), 1)}
+DIGITS = "零一二三四五六七八九"
+SET_LINE = re.compile(r"^[ \t>*`-]*SET[ \t]+(.+?)[ \t]*[=:][ \t]*(\d+)[ \t.*`]*$", re.M)
 
 
 def agent_reply(chat, title, hidden, prompt, tools=False):
@@ -1317,6 +1383,8 @@ def setup(plan=""):
                reads=bot.get("reads", []), past=bot.get("past", {}), problem="",
                updates=bot.get("updates") or secrets.token_urlsafe(24),
                plan=str(Path(plan or bot.get("plan") or Path.home() / "family-plan.md").resolve()))
+    Path(bot["plan"]).parent.mkdir(parents=True, exist_ok=True)
+    start_plan(bot)
     show_commands(bot)
     here = Path(__file__).resolve()
     FOLDER.mkdir(exist_ok=True)
@@ -1353,8 +1421,10 @@ def show_commands(bot):
 def who_is(token):
     try:
         return telegram(token, "getMe")
-    except OFFLINE:
-        return None
+    except urllib.error.HTTPError as error:
+        if error.code in (400, 401, 404):
+            return None
+        raise
 
 
 def ask_token():

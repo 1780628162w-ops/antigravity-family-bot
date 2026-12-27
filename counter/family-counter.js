@@ -10,8 +10,8 @@
 // that counted? It updates itself, but only with a version that the owner of
 // the plan has released and that the family's computer has signed.
 //
-// The family bot sends you this file with the one line that sets it up. Add
-// the word "remove" after its last $f to take it off again.
+// The family bot sends you this file with the one line that sets it up. To take
+// it off again, run it with the word "remove".
 
 const CONFIG = {}; // The family bot fills this in for each person.
 
@@ -49,6 +49,7 @@ const kind = (model) => (/gemini/i.test(model) ? 'gemini' : 'other');
 // Antigravity describes the request on standard input, and may keep that open.
 const input = () => new Promise((done) => {
   let text = '';
+  process.stdin.setEncoding('utf8');
   process.stdin.on('data', (part) => { text += part; if (parse(text)) done(parse(text)); });
   process.stdin.on('end', () => done({}));
   setTimeout(() => done({}), 2000);
@@ -68,8 +69,9 @@ async function hook() {
     }
     // Work that is already running may finish, with its helpers.
     const helper = event.rootConversationId && event.rootConversationId !== event.conversationId;
-    if (event.hookEventName === 'PreInvocation' && !event.invocationNum && !helper && paused(model)) {
-      await getPause(5000).catch(() => {}); // The owner may have given more Pros.
+    if (event.hookEventName === 'PreInvocation' && !event.invocationNum && !helper) {
+      // The owner may have given more Pros, or the last ones were used up since then.
+      if (paused(model) || Date.now() - changed(file('pause.json')) > SLOW_MS) await getPause(3000).catch(() => {});
       if (paused(model)) {
         reply = { injectSteps: [{ errorMessage: { userMessage: paused(model) } }], terminationBehavior: 'terminate' };
       }
@@ -84,22 +86,26 @@ const background = (task) => spawn(process.execPath, [__filename, task], { detac
 
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
 const place = (id) => file('chat-' + String(id || 'none').replace(/[^\w-]/g, ''));
-const counts = (id) => ({ end: 0, counted: 0, blank: 0, ...parse(read(place(id))) });
+const counts = (id) => ({ end: 0, since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))) });
 
 // Saves the numbers of new requests as [time, model, input, cached, output].
 function count(event, model) {
-  const chat = event.transcriptPath || '', known = counts(event.conversationId);
-  const since = Number(read(file('since')));
+  const known = counts(event.conversationId);
+  // Antigravity can name a shorter copy of the chat's file. The place that was read counts for only one of them.
+  const full = event.transcriptPath ? path.join(path.dirname(event.transcriptPath), 'transcript_full.jsonl') : '';
+  const chat = changed(full) ? full : event.transcriptPath || '';
   let text = Buffer.alloc(0);
   try { text = fs.readFileSync(chat); } catch {}
-  const start = known.end > text.length ? 0 : known.end;
+  if (text.length && known.end > text.length) Object.assign(known, { end: 0, since: known.last + 1 }); // Antigravity has written the file anew.
+  const start = known.end, since = Math.max(known.since, Number(read(file('since'))));
   if (text.length) known.end = text.lastIndexOf('\n') + 1;
   const rows = text.subarray(start, Math.max(start, known.end)).toString().split('\n')
     .map((line) => (line.includes('"input_tokens"') ? parse(line) : null))
-    .filter((row) => row && (Date.parse(row.created_at) || Date.now()) >= since)
+    .filter((row) => row && row.input_tokens >= 0 && (Date.parse(row.created_at) || Date.now()) >= since)
     .map((row) => [Date.parse(row.created_at) || Date.now(), String(row.model || model), row.input_tokens || 0,
       row.cache_read_tokens || 0, row.output_tokens || 0]);
   known.counted += rows.length;
+  known.last = Math.max(known.last, ...rows.map((row) => row[0]));
   // Without numbers in the file, count the request itself.
   if (event.hookEventName === 'PostInvocation' && !text.includes('"input_tokens"')) {
     rows.push([Date.now(), model, 0, 0, 0]);
@@ -112,8 +118,11 @@ function count(event, model) {
 
 // Why these models are paused for this person, or nothing.
 function paused(model) {
-  const pause = load('pause.json')[kind(model)];
-  return pause && Date.now() < pause.until * 1000 ? pause.text : '';
+  const until = Number((load('pause.json')[kind(model)] || {}).until) * 1000;
+  if (!(Date.now() < until)) return '';
+  return 'You have used all of your share of the family plan for ' + (kind(model) === 'gemini' ? 'Gemini' : 'Claude and GPT')
+    + '. It is paused for you until ' + new Date(until).toLocaleString('en', { weekday: 'short', day: 'numeric', month: 'short',
+    hour: 'numeric', minute: '2-digit' }) + '. Ask the owner of the plan if you need more.';
 }
 
 // ------------------------------------------------------------ In the background
@@ -222,6 +231,7 @@ function compare() {
 async function check() {
   fs.writeFileSync(file('checked'), '');
   if (await update().catch(() => {})) return; // First, because an update can repair whatever is wrong below.
+  await getPause(30000).catch(() => {});
   const late = compare();
   if (late || read(file('waiting.txt')) || read(file('sending.txt')) || read(file('reported')) !== about()) await sendWaiting(true);
 }
@@ -234,7 +244,7 @@ const about = () => JSON.stringify({ computer: read(file('computer')), system: S
 // Takes the newest version that the family's computer has signed, if it is newer than this one and works.
 async function update() {
   const found = {};
-  (await receive(CONFIG.updates, 30000)).map(parse).filter((piece) => piece && piece.version > CONFIG.version && piece.of <= 20)
+  (await receive(CONFIG.updates, 30000)).map(parse).filter((piece) => piece && piece.version > CONFIG.version && piece.of > 0 && piece.of <= 20)
     .forEach((piece) => { (found[piece.version] = found[piece.version] || Array(piece.of).fill(''))[piece.part] = piece.data; });
   const next = file('next.js');
   for (const version of Object.keys(found).map(Number).sort((a, b) => b - a)) {
@@ -295,8 +305,8 @@ async function test() {
 // Adds up the waiting requests of each minute and model as [minute, model, requests, input, cached, output, number].
 // The bot knows a row by its random number if it gets it twice.
 function addUp() {
-  if (!read(file('waiting.txt'))) return;
-  fs.renameSync(file('waiting.txt'), file('moving.txt'));
+  if (!read(file('waiting.txt')) && !read(file('moving.txt'))) return;
+  if (!read(file('moving.txt'))) fs.renameSync(file('waiting.txt'), file('moving.txt')); // Else the computer went off in the middle.
   const sums = {};
   read(file('moving.txt')).split('\n').map(parse).filter(Boolean).forEach(([time, model, ...tokens]) => {
     const minute = Math.floor(time / 60000);
@@ -371,7 +381,7 @@ function register() {
   if (process.platform === 'darwin') {
     const xml = (text) => '<string>' + escape(text) + '</string>';
     if (write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
-      + '\n<key>ProgramArguments</key><array>' + [process.execPath, COUNTER, 'check'].map(xml).join('') + '</array>\n'
+      + '\n<key>ProgramArguments</key><array>' + [node(), COUNTER, 'check'].map(xml).join('') + '</array>\n'
       + '<key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key>' + xml('1') + '</dict>\n'
       + '<key>StartInterval</key><integer>3600</integer>\n</dict></plist>\n')) {
       stopTask();
@@ -411,17 +421,21 @@ function command() {
       + '"' + program + '" "%~dp0family-counter.js" %*\r\n');
     return (run.includes(' ') ? '"' + run + '"' : run) + ' hook';
   }
-  // The path from PATH stays the same when Node.js is updated. The real one may not.
+  return (inside ? 'ELECTRON_RUN_AS_NODE=1 ' : '') + '"' + node() + '" "' + COUNTER + '" hook';
+}
+
+// The program that runs this. A link like /opt/homebrew/bin/node stays the same when Node.js is updated, and the real place may not.
+function node() {
   const real = (f) => { try { return fs.realpathSync(f); } catch { return ''; } };
-  const found = (process.env.PATH || '').split(':').map((dir) => path.join(dir, 'node'))
-    .find((node) => real(node) === real(process.execPath));
-  return (inside ? 'ELECTRON_RUN_AS_NODE=1 ' : '') + '"' + (found || process.execPath) + '" "' + COUNTER + '" hook';
+  return [...(process.env.PATH || '').split(':'), '/opt/homebrew/bin', '/usr/local/bin'].map((dir) => path.join(dir, 'node'))
+    .find((link) => real(link) === real(process.execPath)) || process.execPath;
 }
 
 async function setUp() {
   if (!CONFIG.url) return console.error('Use the file that the family bot sent you.');
   const hooks = readHooks();
   fs.mkdirSync(DIR, { recursive: true });
+  fs.chmodSync(DIR, 0o700); // The counter holds this person's code.
   if (!read(file('computer'))) fs.writeFileSync(file('computer'), crypto.randomBytes(4).toString('hex'));
   try {
     await send([]);

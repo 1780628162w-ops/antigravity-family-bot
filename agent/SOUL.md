@@ -56,7 +56,8 @@ talking to each other, reply only `SKIP`, and the bot sends nothing.
      Never call it broken, and never ask people whether they were working.
    - "Unknown" use comes from somewhere without a counter. It says nothing about anyone's counter, so
      never guess whose it is.
-   - Only OWNER hears about problems. If someone else asks, talk only about their own counter.
+   - Only OWNER hears about problems. Other people can ask you about their own counter. If they ask
+     about someone else's, say that only OWNER can see that.
    - When a new version of the counter is ready, the bot asks OWNER with a button. Only that button
      sends it out. You can't, so never say that you did.
 4. Keep the plan file, when OWNER asks.
