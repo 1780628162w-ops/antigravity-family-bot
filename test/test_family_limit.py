@@ -474,6 +474,14 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("fix the plan file first", self.answers(1)[0][1])
         self.answers(0)
 
+        # Someone starts to write the file at the moment when the bot reads it.
+        write("- sam: 5\n")
+        time.sleep(0.3)
+        self.run_python("-c", "import family_limit as f\nread = f.follow_plan\ndef half(bot):\n    f.Path(bot['plan']).write_text('')\n"
+                              "    return read(bot)\nf.follow_plan = half\nf.watch_plan()")
+        self.answers(0)
+        self.assertEqual([p["pros"] for p in json.loads((self.folder / "bot.json").read_text())["people"].values()], [5])
+
         # Someone who was taken out by mistake comes back without a new link. While someone is writing, nothing happens.
         write("")
         self.assertIn("0 of 20 Pros given out", self.answers(1)[0][1])
