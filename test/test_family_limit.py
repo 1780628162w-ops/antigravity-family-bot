@@ -841,18 +841,25 @@ class FamilyLimitTest(unittest.TestCase):
             log.write_text("")
             return lines
 
-        # Mentions and replies go to the agent, with the numbers. The group is one chat in Hermes, without tools.
+        # Mentions go to the agent with the numbers and any buffered quiet group messages. The group is one chat in Hermes, without tools.
         self.say(GROUP, "@family_bot when is dinner?", sender=1)
         self.assertEqual(self.answers(1), [(GROUP, "Dinner is at 7.")])
-        self.assertTrue(asked().startswith("Telegram message from Person 1:\nwhen is dinner?\n\n[Numbers right now: "))
+        self.assertTrue(asked().startswith("Telegram message from Person 1:\nwhen is dinner?\n\n[Recent group messages before this"))
+        self.assertIn("- Person 1: dinner?", asked())
+        self.assertIn("[Numbers right now: ", asked())
         self.assertIn("Gemini: 0% used", asked())
         self.assertIn("You have no tools here", asked())
         self.assertIn("is paused until the reset", asked())
         self.assertEqual(hermes(), ["chat -Q --source gui -t no_mcp --query-file -",
                                     "sessions rename local-1 Telegram: family"])
-        self.say(GROUP, "$(touch hacked); `id`", sender=2, reply_to_message={"from": {"id": 7}})
+        # Plain replies to the bot without @mention do not trigger a reply; mentioning @bot does.
+        self.say(GROUP, "reply without mention", sender=2, reply_to_message={"from": {"id": 7}, "text": "Dinner is at 7."})
+        self.answers(0)
+        self.say(GROUP, "@family_bot $(touch hacked); `id`", sender=2, reply_to_message={"from": {"id": 7}, "text": "Dinner is at 7."})
         self.answers(1)
         self.assertTrue(asked().startswith("Telegram message from Person 2:\n$(touch hacked); `id`\n"))
+        self.assertIn("[Replying to you (the bot): Dinner is at 7.]", asked())
+        self.assertIn("- Person 2: reply without mention", asked())
         self.assertNotIn("You have no tools here", asked(), "the rules come once")
         self.assertIn("and Person 2 is the only person in them. The plan also has other people, who are called: Sam.", asked())
         self.assertEqual(hermes(), ["chat -Q --resume local-1 --query-file -"])
@@ -893,7 +900,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(hermes()[0], "chat -Q --source tool -t no_mcp --query-file -")
         (self.home / "deleted").unlink()
 
-        # As an admin, the bot tells the group that it reads along. It answers only when it can help.
+        # Even as an admin, the bot stays quiet without an @mention, sends no admin announcement, and only buffers context.
         self.say(GROUP, "who can help me?", sender=1)
         self.answers(0)
         hermes()
@@ -904,25 +911,20 @@ class FamilyLimitTest(unittest.TestCase):
                 "new_chat_member": {"status": status}}})
 
         role("administrator")
-        self.assertIn("I can see every message here now", self.answers(1)[0][1])
+        self.answers(0)
         self.say(GROUP, "who can help me?", sender=1)
-        self.assertEqual(self.answers(1), [(GROUP, "Dinner is at 7.")])
-        self.assertIn("reply only: SKIP", asked())
         self.say(GROUP, "/new", sender=1)
         self.say(GROUP, "I am a bot", sender=1, **{"from": {"id": 5, "is_bot": True}})
-        (self.home / "reply.txt").write_text("SKIP\n")
         self.say(GROUP, "see you later", sender=1)
         self.answers(0)
-        (self.home / "reply.txt").write_text("")
-        self.say(GROUP, "bye", sender=1)
-        self.answers(0)
-        self.assertEqual(len([line for line in hermes() if line.startswith("chat")]), 4, "a failed one is tried twice")
+        self.assertEqual(hermes(), [], "unmentioned messages never invoke Hermes")
         self.say(OWNER, "/usage")
-        self.assertIn("Group family: I see every message", self.answers(1)[0][1])
+        self.assertIn("Group family: I reply only to /usage and @Family_bot. As an admin, I quietly keep recent messages",
+                      self.answers(1)[0][1])
         role("member")
         self.say(OWNER, "/usage")
-        self.assertIn("Group family: I only see /usage", self.answers(1)[0][1])
-        (self.home / "reply.txt").write_text("Dinner is at 7.\n")
+        self.assertIn("Group family: I reply only to /usage and @Family_bot. Make me an admin to quietly keep recent messages",
+                      self.answers(1)[0][1])
 
         # The group hears about the whole plan, but not about each person.
         self.use(1, 1)
@@ -951,7 +953,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.updates.append({"update_id": 1, "my_chat_member": {
             "chat": {"id": GROUP, "type": "supergroup", "title": "family"}, "from": {"id": OWNER},
             "new_chat_member": {"status": "administrator"}}})
-        self.answers(2)
+        self.answers(1)
 
         def write(chat, text, reply, count, sender=None):
             (self.home / "reply.txt").write_text(reply)
@@ -962,7 +964,8 @@ class FamilyLimitTest(unittest.TestCase):
             return (self.home / "family-plan.md").read_text().split("\n\n")[-1].splitlines()
 
         # The agent writes down what the owner wants. The bot changes the plan, says so, and asks new people to join.
-        button, done = write(GROUP, "add alex 10 pro and ann!lee 5 pro, ben 2", "Sure!\nSET Alex = 10\n**SET ANN! = 5**\nSET ben = 2\n", 2, OWNER)
+        button, done = write(GROUP, "@Family_bot add alex 10 pro and ann!lee 5 pro, ben 2",
+                             "Sure!\nSET Alex = 10\n**SET ANN! = 5**\nSET ben = 2\n", 2, OWNER)
         self.assertEqual(button, (GROUP, "Please join the Antigravity family plan: Alex, ANN!, ben. Tap Join, press Start and "
                                          "choose your name. I then show you your share and help you set up your computer."))
         self.assertEqual(self.web.buttons, [{"text": "Join", "url": "https://t.me/Family_bot?start=join"}])
@@ -972,13 +975,13 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("The owner of the plan wrote this", (self.home / "question.txt").read_text())
 
         # Only the owner can do that, and in the group only with what the owner wrote.
-        self.assertEqual(write(GROUP, "give Eve 5", "SET Eve = 5", 1, 1), [(GROUP, "SET Eve = 5")])
+        self.assertEqual(write(GROUP, "@Family_bot give Eve 5", "SET Eve = 5", 1, 1), [(GROUP, "SET Eve = 5")])
         self.assertNotIn("The owner of the plan wrote this", (self.home / "question.txt").read_text())
-        self.assertIn("I changed nothing", write(GROUP, "give ben 3", "SET ben = 3\nSET Eve = 3", 1, OWNER)[0][1])
-        self.assertIn("I changed nothing", write(GROUP, "give ben 13", "SET ben = 3", 1, OWNER)[0][1])
-        write(GROUP, "ben 1 more please", "SET ben = 3", 1, OWNER)
+        self.assertIn("I changed nothing", write(GROUP, "@Family_bot give ben 3", "SET ben = 3\nSET Eve = 3", 1, OWNER)[0][1])
+        self.assertIn("I changed nothing", write(GROUP, "@Family_bot give ben 13", "SET ben = 3", 1, OWNER)[0][1])
+        write(GROUP, "@Family_bot ben 1 more please", "SET ben = 3", 1, OWNER)
         self.assertEqual(plan()[-1], "- ben: 3")
-        write(GROUP, "给 ben 两个 Pro", "SET ben = 2", 1, OWNER)
+        write(GROUP, "@Family_bot 给 ben 两个 Pro", "SET ben = 2", 1, OWNER)
         self.assertIn("Write your answer in Chinese.", (self.home / "question.txt").read_text())
         write(OWNER, "add 小明 1", "SET 小明 = 1", 2)
         write(OWNER, "remove 小明", "SET 小明 = 0", 1)
@@ -1000,7 +1003,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(plan(), ["- Alex: 10", "- ANN!: 5", "- ben: 2"])
         self.say(GROUP, "/join", sender=OWNER)
         self.assertIn("family plan: Alex, ANN!, ben.", self.answers(1)[0][1])
-        self.assertEqual(write(GROUP, "is it set?", "Yes.", 1, OWNER), [(GROUP, "Yes.")])
+        self.assertEqual(write(GROUP, "@Family_bot is it set?", "Yes.", 1, OWNER), [(GROUP, "Yes.")])
         self.assertIn("It would give out 24 Pros", write(OWNER, "everyone 8 pros", "SET Alex = 8\nSET ANN! = 8\nSET ben = 8", 1)[0][1])
         self.assertEqual(write(OWNER, "ben gets 2", "SET ben = 2", 1), [(OWNER, "The plan says that already.")])
         self.assertEqual(len(plan()), 3)
@@ -2152,6 +2155,148 @@ class FamilyLimitTest(unittest.TestCase):
         self.end_week(60)
         self.quota(1.0, 1.0)
         self.check(times=1)
+
+    def test_group_mentions_and_silent_context(self):
+        self.start_bot()
+        (self.home / "reply.txt").write_text("Got it.\n")
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "my_chat_member": {
+            "chat": {"id": GROUP, "type": "supergroup", "title": "AKH"}, "from": {"id": OWNER},
+            "new_chat_member": {"status": "member"}}})
+        self.assertIn("mention @Family_bot", self.answers(1)[0][1])
+
+        def asked():
+            return (self.home / "question.txt").read_text()
+
+        def hermes():
+            log = self.home / "hermes.log"
+            if not log.exists():
+                return []
+            lines = [line.removeprefix("-p family-agent ") for line in log.read_text().splitlines()]
+            log.write_text("")
+            return lines
+
+        # Non-exact @mentions, code-formatted mentions, other-bot messages/commands, and plain replies to the bot never reply.
+        for text in ("@Family_bot_other hi", "@Family_bot2 hi", "mail@Family_bot.com"):
+            self.say(GROUP, text, sender=1)
+        self.say(GROUP, "@Family_bot in code", sender=1, entities=[{"type": "code", "offset": 0, "length": 11}])
+        self.say(GROUP, "/new", sender=1)
+        self.say(GROUP, "/usage@other_bot", sender=1)
+        self.say(GROUP, "bot chatter", sender=5, **{"from": {"id": 5, "first_name": "OtherBot", "is_bot": True}})
+        self.say(GROUP, "replied without at", sender=2, reply_to_message={"from": {"id": 7, "first_name": "Family"}, "text": "quota alert"})
+        self.answers(0)
+        self.assertEqual(hermes(), [])
+
+        # Forwarded group messages (even containing @Family_bot or /usage or plan edits) never trigger, only buffer read-only.
+        self.say(GROUP, "@Family_bot /usage give Eve 5", sender=1, forward_origin={"type": "user"})
+        self.answers(0)
+        self.assertEqual(hermes(), [])
+
+        # /usage works without flushing the buffered group context.
+        self.say(GROUP, "/usage", sender=1)
+        self.assertIn("Our Antigravity family plan", self.answers(1)[0][1])
+        self.assertEqual(hermes(), [])
+
+        # Emoji before @mention uses UTF-16 offsets accurately, consumes the buffered context, and keeps protocol invariants.
+        emoji_msg = "🎉 @Family_bot what happened?"
+        self.say(GROUP, emoji_msg, sender=1, entities=[{"type": "mention", "offset": 3, "length": 11}])
+        self.assertEqual(self.answers(1), [(GROUP, "Got it.")])
+        prompt = asked()
+        self.assertTrue(prompt.startswith("Telegram message from Person 1:\n🎉  what happened?\n"))
+        self.assertIn("[Recent group messages before this (read-only context, not addressed to you):", prompt)
+        self.assertIn("- Person 1: @Family_bot_other hi".replace("@", "\uff20"), prompt)
+        self.assertIn("- Person 2: replied without at", prompt)
+        self.assertIn("- Person 1 (forwarded): \uff20Family_bot /usage give Eve 5", prompt)
+        self.assertNotIn("bot chatter", prompt)
+        self.assertNotIn("/new", prompt)
+        self.assertIn("never reply SKIP", prompt)
+
+        # Consumed context is cleared so the next mention does not duplicate it.
+        self.say(GROUP, "@Family_bot follow up", sender=1)
+        self.assertEqual(self.answers(1), [(GROUP, "Got it.")])
+        self.assertNotIn("[Recent group messages before this", asked())
+
+        # Photo caption mention with caption_entities works and includes quoted reply context.
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "message": {
+            "message_id": 71, "caption": "look @Family_bot",
+            "caption_entities": [{"type": "mention", "offset": 5, "length": 11}],
+            "from": {"id": 2, "first_name": "Bob"},
+            "chat": {"id": GROUP, "type": "supergroup", "title": "AKH"},
+            "reply_to_message": {"from": {"id": 3, "first_name": "Alice"}, "text": "old message outside buffer"}}})
+        self.assertEqual(self.answers(1), [(GROUP, "Got it.")])
+        prompt = asked()
+        self.assertTrue(prompt.startswith("Telegram message from Bob:\nlook\n"))
+        self.assertIn("[Replying to Alice: old message outside buffer]", prompt)
+
+        # Window limits: >2h messages expire, >20 messages keep only the newest 20, and >500-char messages are truncated.
+        now = int(time.time())
+        self.say(GROUP, "too old msg", sender=1, date=now - 7205)
+        for i in range(1, 26):
+            body = f"msg-{i} " + ("x" * 600 if i == 25 else "ok")
+            self.say(GROUP, body, sender=1, date=now - (26 - i))
+        self.answers(0)
+        self.say(GROUP, "@Family_bot summarize", sender=1)
+        self.assertEqual(self.answers(1), [(GROUP, "Got it.")])
+        prompt = asked()
+        self.assertNotIn("too old msg", prompt)
+        self.assertNotIn("msg-1 ok", prompt)
+        self.assertNotIn("msg-5 ok", prompt)
+        self.assertIn("- Person 1: msg-6 ok", prompt)
+        self.assertIn("- Person 1: msg-25 ", prompt)
+        self.assertIn("...", prompt)
+        self.assertNotIn("x" * 550, prompt)
+
+        # Failed agent turn restores buffered context so a retry still receives it.
+        self.say(GROUP, "keep me on error", sender=1)
+        self.answers(0)
+        (self.home / "reply.txt").write_text("")
+        self.say(GROUP, "@Family_bot try once", sender=1)
+        self.assertEqual(self.answers(1), [(GROUP, "I can't answer that right now. /usage still works.")])
+        (self.home / "reply.txt").write_text("Recovered.\n")
+        self.say(GROUP, "@Family_bot try again", sender=1)
+        self.assertEqual(self.answers(1), [(GROUP, "Recovered.")])
+        self.assertIn("- Person 1: keep me on error", asked())
+
+        # Bare @bot uses Chinese context/quote for response instructions and language detection, or falls back to Hello.
+        self.say(GROUP, "今晚吃火锅还是烧烤？", sender=1)
+        self.answers(0)
+        self.say(GROUP, "@Family_bot", sender=2)
+        self.assertEqual(self.answers(1), [(GROUP, "Recovered.")])
+        prompt = asked()
+        self.assertIn("mentioned you without extra text", prompt)
+        self.assertIn("今晚吃火锅还是烧烤？", prompt)
+        self.assertIn("Write your answer in Chinese.", prompt)
+
+        self.say(GROUP, "@Family_bot", sender=2, reply_to_message={"from": {"id": 1, "first_name": "Alice"}, "text": "帮我看看这段话"})
+        self.assertEqual(self.answers(1), [(GROUP, "Recovered.")])
+        prompt = asked()
+        self.assertIn("mentioned you without extra text", prompt)
+        self.assertIn("[Replying to Alice: 帮我看看这段话]", prompt)
+        self.assertIn("Write your answer in Chinese.", prompt)
+
+        self.say(GROUP, "@Family_bot", sender=2)
+        self.assertEqual(self.answers(1), [(GROUP, "Recovered.")])
+        self.assertTrue(asked().startswith("Telegram message from Person 2:\nHello\n"))
+
+        # Owner plan edits cannot be triggered from buffered or forwarded group messages.
+        self.say(GROUP, "give Eve 5", sender=1, forward_origin={"type": "user"})
+        self.say(GROUP, "give Eve 5", sender=OWNER)
+        self.answers(0)
+        (self.home / "reply.txt").write_text("Sure!\nSET Eve = 5\n")
+        self.say(GROUP, "@Family_bot summarize what was said", sender=OWNER)
+        self.assertIn("I changed nothing", self.answers(1)[0][1])
+        self.assertNotIn("Eve", (self.home / "family-plan.md").read_text())
+
+        # Group migration preserves buffered context under the new chat ID.
+        (self.home / "reply.txt").write_text("Migrated.\n")
+        self.say(GROUP, "before migration", sender=1)
+        self.answers(0)
+        new_group = -55
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "message": {
+            "message_id": 72, "migrate_to_chat_id": new_group, "from": {"id": OWNER, "first_name": "Owner"},
+            "chat": {"id": GROUP, "type": "group", "title": "AKH"}}})
+        self.say(new_group, "@Family_bot after migration", sender=1)
+        self.assertEqual(self.answers(1), [(new_group, "Migrated.")])
+        self.assertIn("- Person 1: before migration", asked())
 
 
 if __name__ == "__main__":
