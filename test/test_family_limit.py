@@ -38,6 +38,8 @@ class Internet(BaseHTTPRequestHandler):
                 return self.reply(500, "{}")
             server.relayed.append({"id": f"m{len(server.relayed)}", "time": int(time.time()), "event": "message",
                                    "topic": self.path[1:], "message": body})
+            if server.on_relay:
+                server.on_relay(self.path[1:], body)
             return self.reply(200, "{}")
         token, method = self.path[len("/bot"):].split("/")
         result, code = True, 200 if token == server.token else 401
@@ -92,7 +94,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.quota(1, 1)
         web = self.web = ThreadingHTTPServer(("127.0.0.1", 0), Internet)
         web.token, web.updates, web.sent, web.other, web.blocked, web.relayed, web.files = "7:new", [], [], [], {}, [], {}
-        web.members, web.buttons, web.closed = [], [], False
+        web.members, web.buttons, web.closed, web.on_relay = [], [], False, None
         web.handle_error = lambda *args: None  # The service hangs up when the test stops it.
         threading.Thread(target=web.serve_forever, daemon=True).start()
         self.addCleanup(web.server_close)
@@ -407,6 +409,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(times=1)
         self.assertRegex((self.home / "family-usage.md").read_text(),
                          r"^Written by the family bot at .*\n\n[^$]*Gemini: 0% used.*\n- Sam: 0 of 2 Pros \(0%\), no counter yet\n[^$]*2 of 20 Pros given out")
+        self.assertEqual((self.home / "family-usage.md").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.folder / "use.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.home.glob("family-usage.md.*.new")), [])
+        self.assertEqual(list(self.folder.glob("use.json.*.new")), [])
 
         # Someone who has joined can't use up another person's link.
         link = re.search(r"start=(\S+)", ask("/add Lee 1")).group(1)
@@ -1325,12 +1331,22 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(look(), old)
         updates[0]["message"] = true[0]
 
+        (self.sam / ".family-counter/states.json").write_text('{"antigravity": "broken"}')
         new = look()
         self.assertTrue(new.endswith("// best\n"))
         config = [json.loads(re.search(r"const CONFIG = (.*);", text)[1]) for text in (old, new)]
-        self.assertGreater(config[1].pop("version"), config[0].pop("version"))
+        old_ver, new_ver = config[0].pop("version"), config[1].pop("version")
+        self.assertGreater(new_ver, old_ver)
         self.assertEqual(*config)
         self.assertEqual((self.sam / ".family-counter/previous.js").read_text(), old)
+        check_lock = self.sam / ".family-counter/check.lock"
+        end = time.time() + 5
+        while (not any(r.get("version") == new_ver for r in self.reports()) or check_lock.exists()) and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(check_lock.exists(), "self-update leaves no stale check.lock")
+        latest = [r for r in self.reports() if r.get("version") == new_ver][-1]
+        self.assertEqual(latest["state"], "ok")
+        self.assertEqual(json.loads((self.sam / ".family-counter/reported").read_text())["version"], new_ver)
         self.assertEqual(self.hook("PreInvocation", ""), {})
         self.check(times=1)
         self.assertNotIn("newest version", (self.home / "family-usage.md").read_text(), "the new version has said hello")
@@ -1343,8 +1359,20 @@ class FamilyLimitTest(unittest.TestCase):
             self.answers(1)
             self.check(times=1)
             self.assertEqual(look(), new)
+            self.assertFalse(check_lock.exists())
         self.say(OWNER, "/usage")
         self.assertIn(" It gets the newest version by itself.", self.answers(1)[0][1])
+
+        # updated() must never clobber an active check.lock held by another process.
+        check_lock.write_text("held-by-other")
+        (self.sam / ".family-counter/states.json").write_text('{"antigravity": "broken"}')
+        self.node(self.installed, "updated")
+        self.assertTrue(check_lock.exists())
+        self.assertEqual(check_lock.read_text(), "held-by-other")
+        self.assertFalse((self.sam / ".family-counter/states.json").exists())
+        check_lock.unlink()
+        self.node(self.installed, "check")
+        self.assertFalse(check_lock.exists())
 
         # People with an old counter get the new file, with the steps.
         self.add("Kim", 2, 2)
@@ -1355,6 +1383,21 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual([chat for chat, _ in sent], [2, 2, OWNER])
         self.assertIn("I sent the file with the steps to Kim.", sent[2][1])
         self.assertTrue(self.web.files[2].endswith("// newest\n"))
+
+        # A user currently paused on Gemini still accepts valid signed self-updates without creating failed.
+        self.check(times=1)
+        (self.sam / ".family-counter/failed").unlink(missing_ok=True)
+        self.web.relayed.append({"id": f"m{len(self.web.relayed)}", "time": int(time.time()), "event": "message",
+                                 "topic": f"{self.code(1)}-pause",
+                                 "message": json.dumps({"gemini": {"until": int(time.time()) + 3600}})})
+        paused_new = look()
+        self.assertTrue(paused_new.endswith("// newest\n"))
+        self.assertFalse((self.sam / ".family-counter/failed").exists())
+        end = time.time() + 5
+        while check_lock.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertFalse(check_lock.exists())
+        self.assertEqual(self.hook("PreInvocation", "", model="gemini-4-pro")["terminationBehavior"], "terminate")
 
     def test_simple_chat_does_not_absorb_uncounted_drop(self):
         # Mid-week start at 50% left, giving Lin 2 Pros.
@@ -1496,9 +1539,13 @@ class FamilyLimitTest(unittest.TestCase):
                                   "rootConversationId": "real", "transcriptPath": str(compact), "invocationNum": 0})
             p = subprocess.Popen(command, shell=True, env=self.sam_env, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            procs.append((p, payload))
-        for p, payload in procs:
-            out, _ = p.communicate(payload, timeout=15)
+            p.stdin.write(payload)
+            p.stdin.close()
+            p.stdin = None
+            procs.append(p)
+        for p in procs:
+            out, err = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, err)
             self.assertEqual(json.loads(out), {})
         self.assertEqual(self.wait_for(1), [["gemini-4-carbon-high", 1, 600000, 40000, 800]])
 
@@ -1578,6 +1625,533 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("- Kim: 2 of 5 Pros (40%)", after_reset)
         self.assertIn("orchestrator-neon: 10 requests, 1,000,000 new", after_reset)
         self.assertNotIn("99,000 new", after_reset)
+
+    def test_counter_concurrency_lock_timeout_and_edge_cases(self):
+        self.install_counter()
+        self.sam_env["FAMILY_COUNTER_BATCH_MS"] = "30"
+        fc = self.sam / ".family-counter"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+
+        def read_opt(path):
+            return path.read_text(encoding="utf-8") if path.exists() else ""
+
+        def all_rows():
+            return [row for report in self.reports() for row in report["use"]]
+
+        def drain_send():
+            end = time.time() + 10
+            while time.time() < end:
+                if (fc / "send.lock").exists():
+                    time.sleep(0.02)
+                    continue
+                if read_opt(fc / "waiting.txt") or (fc / "moving.txt").exists() or read_opt(fc / "sending.txt"):
+                    self.node(self.installed, "send")
+                    continue
+                break
+
+        # C6 + E1: all-zero / negative token rows are never queued and never billed as UNMEASURED.
+        zero_chat = self.sam / "zero_chat.jsonl"
+        zero_chat.write_text("\n".join(map(json.dumps, [
+            {"step_index": 1, "created_at": now_iso, "model": "gemini-4-pro", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 5},
+            {"step_index": 2, "created_at": now_iso, "model": "gemini-4-pro", "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0},
+            {"step_index": 3, "created_at": now_iso, "model": "gemini-4-pro", "input_tokens": -10, "cache_read_tokens": None, "output_tokens": 0},
+        ])) + "\n", encoding="utf-8")
+        before = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", zero_chat, conversationId="zero1"), {})
+        self.assertEqual(self.hook("Stop", zero_chat, conversationId="zero1"), {})
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before:]], [["gemini-4-pro", 1, 500, 0, 5]])
+        chat_zero1 = json.loads((fc / "chat-zero1").read_text(encoding="utf-8"))
+        self.assertEqual((chat_zero1["counted"], chat_zero1["blank"]), (1, 0))
+
+        # Fresh chat with ONLY an all-zero canceled row produces 0 queued rows, 0 blank, and 0 UNMEASURED billing.
+        only_zero = self.sam / "only_zero.jsonl"
+        only_zero.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+        }) + "\n", encoding="utf-8")
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("Stop", only_zero, conversationId="zero2"), {})
+        self.assertEqual(self.hook("PostInvocation", only_zero, conversationId="zero2"), {})
+        self.assertEqual(self.hook("PostInvocation", only_zero, conversationId="zero3"), {})
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+        for cid in ("zero2", "zero3"):
+            state = json.loads((fc / f"chat-{cid}").read_text(encoding="utf-8"))
+            self.assertEqual((state["counted"], state["blank"]), (0, 0))
+        drain_send()
+        self.assertEqual(all_rows()[before_rows:], [])
+        self.check(times=1)
+        sam_reqs = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"][self.code(1)]["requests"]
+        self.assertEqual(len(sam_reqs), 1)
+        self.assertEqual(sam_reqs[0][3], 500 + 6 * 5)
+
+        # Empty PreInvocation does not write chat-<id>; empty PostInvocation still records blank == 1.
+        self.assertEqual(self.hook("PreInvocation", "", conversationId="empty-pre-1", rootConversationId="empty-pre-1"), {})
+        self.assertEqual(self.hook("PreInvocation", self.sam / "missing.jsonl", conversationId="empty-pre-2", rootConversationId="empty-pre-2"), {})
+        self.assertFalse((fc / "chat-empty-pre-1").exists())
+        self.assertFalse((fc / "chat-empty-pre-2").exists())
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", "", conversationId="blank-post"), {})
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 0, 0, 0]])
+        self.assertEqual(json.loads((fc / "chat-blank-post").read_text(encoding="utf-8"))["blank"], 1)
+
+        # Compatibility layer: legacy chat-<id> ({end, counted, blank}, no line/step/file) migrates cleanly with UTF-8 + shrunk file.
+        legacy_chat = self.sam / "legacy_chat.jsonl"
+        legacy_chat.write_text(
+            json.dumps({"content": "你好世界"}) + "\n" + json.dumps({
+                "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+                "input_tokens": 50000, "cache_read_tokens": 0, "output_tokens": 50,
+            }) + "\n", encoding="utf-8")
+        old_end = len(legacy_chat.read_bytes())
+        (fc / "chat-legacy").write_text(json.dumps({"end": old_end, "counted": 1, "blank": 0}), encoding="utf-8")
+        with legacy_chat.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "step_index": 2, "created_at": now_iso, "model": "gemini-4-pro",
+                "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 20,
+            }) + "\n")
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("Stop", legacy_chat, conversationId="legacy"), {})
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 12000, 0, 20]])
+        migrated = json.loads((fc / "chat-legacy").read_text(encoding="utf-8"))
+        self.assertEqual((migrated["line"], migrated["step"], migrated["counted"], migrated["end"]),
+                         (3, 2, 2, len(legacy_chat.read_bytes())))
+
+        # Legacy shrunk file (known.line === null && known.end > text.length) advances since from known.last.
+        legacy_shrunk = self.sam / "legacy_shrunk.jsonl"
+        legacy_shrunk.write_text(json.dumps({
+            "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 8888, "cache_read_tokens": 0, "output_tokens": 8,
+        }) + "\n", encoding="utf-8")
+        (fc / "chat-legacy-shrunk").write_text(json.dumps({
+            "end": 99999, "counted": 1, "blank": 0, "last": int(time.time() * 1000) + 10000,
+        }), encoding="utf-8")
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("Stop", legacy_shrunk, conversationId="legacy-shrunk"), {})
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+        self.assertEqual(all_rows()[before_rows:], [])
+        self.assertEqual(json.loads((fc / "chat-legacy-shrunk").read_text(encoding="utf-8"))["counted"], 1)
+
+        # C1: concurrent hooks across 12 distinct chats + overlapping send workers lose 0 rows and double-count 0 rows.
+        drain_send()
+        before_rows = len(all_rows())
+        n_chats = 12
+        race_env = {**self.sam_env, "FAMILY_COUNTER_BATCH_MS": "20"}
+        hook_cmd = json.loads(self.hooks.read_text(encoding="utf-8"))["family-counter"]["PostInvocation"][0]["command"]
+        race_files = []
+        for i in range(n_chats):
+            path = self.sam / f"race_{i}.jsonl"
+            path.write_text(json.dumps({
+                "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+                "input_tokens": 1000 + i, "cache_read_tokens": 0, "output_tokens": 10,
+            }) + "\n", encoding="utf-8")
+            race_files.append(path)
+        procs = []
+        for i, path in enumerate(race_files):
+            payload = json.dumps({"hookEventName": "PostInvocation", "modelName": "gemini-4-pro",
+                                  "conversationId": f"race-{i}", "rootConversationId": f"race-{i}",
+                                  "transcriptPath": str(path), "invocationNum": 0})
+            p = subprocess.Popen(hook_cmd, shell=True, env=race_env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p.stdin.write(payload)
+            p.stdin.close()
+            p.stdin = None
+            procs.append(p)
+        senders = [subprocess.Popen([f"{self.sam}/bin/node", str(self.installed), "send"], env=race_env) for _ in range(2)]
+        for p in procs:
+            out, err = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual(json.loads(out), {})
+        for s in senders:
+            self.assertEqual(s.wait(timeout=15), 0)
+        drain_send()
+        race_rows = all_rows()[before_rows:]
+        self.assertEqual(sum(r[2] for r in race_rows), n_chats)
+        self.assertEqual(sum(r[3] for r in race_rows), sum(1000 + i for i in range(n_chats)))
+        self.assertEqual(sum(r[5] for r in race_rows), 10 * n_chats)
+        self.assertEqual(len({r[6] for r in race_rows}), len(race_rows))
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+        self.assertEqual(read_opt(fc / "sending.txt"), "")
+        self.assertFalse((fc / "moving.txt").exists())
+        self.assertFalse((fc / "queue.lock").exists())
+
+        # C1 deterministic queue.lock contention + timeout cursor safety (timeout must NOT advance chat-<id>).
+        q_chat = self.sam / "q_chat.jsonl"
+        q_chat.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 7777, "cache_read_tokens": 0, "output_tokens": 7,
+        }) + "\n", encoding="utf-8")
+        q_lock = fc / "queue.lock"
+        q_lock.write_text("brief-hold", encoding="utf-8")
+        timer = threading.Timer(0.15, lambda: q_lock.unlink(missing_ok=True))
+        timer.daemon = True
+        timer.start()
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", q_chat, conversationId="qlock"), {})
+        timer.join(timeout=5)
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 7777, 0, 7]])
+        self.assertFalse(q_lock.exists())
+
+        qt_chat = self.sam / "qt_chat.jsonl"
+        qt_chat.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 6543, "cache_read_tokens": 0, "output_tokens": 6,
+        }) + "\n", encoding="utf-8")
+        q_lock.write_text("held-q", encoding="utf-8")
+        before_rows = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", qt_chat, conversationId="qtimeout"), {})
+        self.assertTrue(q_lock.exists())
+        self.assertEqual(q_lock.read_text(encoding="utf-8"), "held-q")
+        self.assertFalse((fc / "chat-qtimeout").exists(), "queue.lock timeout must not advance chat cursor")
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+        q_lock.unlink()
+        self.assertEqual(self.hook("PostInvocation", qt_chat, conversationId="qtimeout"), {})
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 6543, 0, 6]])
+
+        # C2: held count-<id>.lock times out cleanly without running fn(), deleting lock, or writing chat/waiting.
+        locked_chat = self.sam / "locked_chat.jsonl"
+        locked_chat.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 4321, "cache_read_tokens": 0, "output_tokens": 5,
+        }) + "\n", encoding="utf-8")
+        c_lock = fc / "count-lockedchat.lock"
+        c_lock.write_text("other-holder", encoding="utf-8")
+        before_rows = len(all_rows())
+        t0 = time.monotonic()
+        self.assertEqual(self.hook("PostInvocation", locked_chat, conversationId="lockedchat"), {})
+        self.assertGreaterEqual(time.monotonic() - t0, 1.8)
+        self.assertTrue(c_lock.exists())
+        self.assertEqual(c_lock.read_text(encoding="utf-8"), "other-holder")
+        self.assertFalse((fc / "chat-lockedchat").exists())
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+        c_lock.unlink()
+        self.assertEqual(self.hook("PostInvocation", locked_chat, conversationId="lockedchat"), {})
+        drain_send()
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 4321, 0, 5]])
+        self.assertFalse(c_lock.exists())
+
+        # C5: sendWaiting() sends state updates on empty queue and catches mid-flight state changes while send.lock is held.
+        (fc / "states.json").write_text("{}", encoding="utf-8")
+        self.node(self.installed, "check")
+        drain_send()
+        (fc / "states.json").write_text('{"antigravity": "broken"}', encoding="utf-8")
+        before_rep = len(self.reports())
+        self.node(self.installed, "send")
+        sent = self.reports()[before_rep:]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["state"], sent[0]["use"]), ("broken", []))
+        self.assertEqual(json.loads((fc / "reported").read_text(encoding="utf-8"))["state"], "broken")
+
+        (fc / "states.json").write_text("{}", encoding="utf-8")
+        self.node(self.installed, "check")
+        drain_send()
+        (fc / "waiting.txt").write_text(json.dumps([int(time.time() * 1000), "gemini-4-pro", 500, 0, 5]) + "\n", encoding="utf-8")
+        triggered = []
+
+        def mutate_state(topic, _body):
+            if topic == self.code(1) and not triggered:
+                triggered.append(True)
+                (fc / "states.json").write_text('{"antigravity": "missed"}', encoding="utf-8")
+
+        before_rep = len(self.reports())
+        self.web.on_relay = mutate_state
+        try:
+            self.node(self.installed, "send")
+        finally:
+            self.web.on_relay = None
+        sent = self.reports()[before_rep:]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["state"], "ok")
+        self.assertEqual([r[1:6] for r in sent[0]["use"]], [["gemini-4-pro", 1, 500, 0, 5]])
+        self.assertEqual((sent[1]["state"], sent[1]["use"]), ("missed", []))
+        self.assertEqual(json.loads((fc / "reported").read_text(encoding="utf-8"))["state"], "missed")
+
+        # Corrupt moving.txt ("{}\n[]\n") + valid waiting.txt with reported === about() still drains waiting.txt and skips [].
+        (fc / "moving.txt").write_text("{}\n[]\n", encoding="utf-8")
+        (fc / "waiting.txt").write_text(json.dumps([int(time.time() * 1000), "gemini-4-pro", 888, 0, 8]) + "\n", encoding="utf-8")
+        before_rows = len(all_rows())
+        self.node(self.installed, "send")
+        sent_rows = all_rows()[before_rows:]
+        self.assertEqual([r[1:6] for r in sent_rows], [["gemini-4-pro", 1, 888, 0, 8]])
+        self.assertTrue(all(0 <= r[0] < 10 for r in sent_rows), sent_rows)
+        self.assertFalse((fc / "moving.txt").exists())
+        self.assertEqual(read_opt(fc / "waiting.txt"), "")
+
+        # Corrupt/truncated sent file must not produce NaN -> 10-minute SLOW_MS stall; corrupt sending.txt line is skipped.
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        for bad_sent in (f"{today} corrupt", today):
+            (fc / "sent").write_text(bad_sent, encoding="utf-8")
+            (fc / "sending.txt").write_text("{}\n", encoding="utf-8")
+            (fc / "waiting.txt").write_text(json.dumps([int(time.time() * 1000), "gemini-4-pro", 321, 0, 3]) + "\n", encoding="utf-8")
+            before_rows = len(all_rows())
+            t0 = time.monotonic()
+            res = subprocess.run([f"{self.sam}/bin/node", str(self.installed), "send"],
+                                 env=self.sam_env, capture_output=True, text=True, timeout=5, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 1, 321, 0, 3]])
+            self.assertEqual((fc / "sent").read_text(encoding="utf-8"), f"{today} 1")
+            self.assertEqual(read_opt(fc / "sending.txt"), "")
+
+        # Lock timeout inside compare() must not falsely mark an idle chat 'broken' or permanently skip recovery.
+        (fc / "states.json").write_text("{}", encoding="utf-8")
+        (fc / "chats.json").write_text("{}", encoding="utf-8")
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True, exist_ok=True)
+        cmp_db = product / "conversations/cmplock.db"
+        with contextlib.closing(sqlite3.connect(cmp_db)) as base:
+            base.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+            base.executemany("INSERT INTO gen_metadata VALUES (?, 'x', 1)", [[0], [1], [2]])
+            base.commit()
+        os.utime(cmp_db, (time.time() - 0.1, time.time() - 0.1))
+        cmp_log = product / "brain/cmplock/.system_generated/logs/transcript_full.jsonl"
+        cmp_log.parent.mkdir(parents=True, exist_ok=True)
+        cmp_log.write_text("\n".join(json.dumps({
+            "step_index": i + 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 10,
+        }) for i in range(3)) + "\n", encoding="utf-8")
+        cmp_lock = fc / "count-cmplock.lock"
+        cmp_lock.write_text("held-cmp", encoding="utf-8")
+        before_rows = len(all_rows())
+        self.node(self.installed, "check")
+        self.assertTrue(cmp_lock.exists())
+        self.assertEqual(json.loads((fc / "states.json").read_text(encoding="utf-8")), {})
+        self.assertNotIn("cmplock", json.loads((fc / "chats.json").read_text(encoding="utf-8")))
+        self.assertEqual(all_rows()[before_rows:], [])
+        cmp_lock.unlink()
+        self.node(self.installed, "check")
+        drain_send()
+        self.assertEqual(json.loads((fc / "states.json").read_text(encoding="utf-8")).get("antigravity"), "missed")
+        self.assertIn("cmplock", json.loads((fc / "chats.json").read_text(encoding="utf-8")))
+        self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 3, 3000, 0, 30]])
+
+        # C4 (run last because win32 register() rewrites hooks.json): missing and corrupt computer files heal to valid 8-hex IDs.
+        fake_schtasks = self.sam / "bin/schtasks"
+        fake_schtasks.write_text('#!/bin/sh\necho "$@" >> "$HOME/schtasks.log"\n', encoding="utf-8")
+        fake_schtasks.chmod(0o755)
+        comp_file = fc / "computer"
+        comp_file.unlink(missing_ok=True)
+        (fc / "reported").unlink(missing_ok=True)
+        self.node(self.installed, "check")
+        cid = comp_file.read_text(encoding="utf-8")
+        self.assertRegex(cid, r"^[0-9a-f]{8}$")
+        self.assertEqual(self.reports()[-1]["computer"], cid)
+
+        win32_script = (
+            "Object.defineProperty(process, 'platform', { value: 'win32' });"
+            f"process.argv = [process.execPath, {json.dumps(str(self.installed))}, 'updated'];"
+            f"require({json.dumps(str(self.installed))});"
+        )
+        check_lock = fc / "check.lock"
+        check_lock.write_text("skip-network-check", encoding="utf-8")
+        for seed in (None, "not-hex!"):
+            if seed is None:
+                comp_file.unlink(missing_ok=True)
+            else:
+                comp_file.write_text(seed, encoding="utf-8")
+            (fc / "task").unlink(missing_ok=True)
+            (fc / "task.xml").unlink(missing_ok=True)
+            self.node("-e", win32_script)
+            healed = comp_file.read_text(encoding="utf-8")
+            self.assertRegex(healed, r"^[0-9a-f]{8}$")
+            self.assertNotEqual(healed, "not-hex!")
+            xml = (fc / "task.xml").read_bytes().decode("utf-16")
+            self.assertNotIn("NaN", xml)
+            self.assertIn(f"<StartBoundary>2026-01-01T00:{int(healed, 16) % 60:02d}:00</StartBoundary>", xml)
+            self.assertTrue((fc / "task").exists())
+        self.assertIn("/Create /F /TN family-counter /XML", (self.sam / "schtasks.log").read_text(encoding="utf-8"))
+        check_lock.unlink(missing_ok=True)
+
+    def test_server_shared_drop_learning_and_resilience(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.add("Kim", 5, 2)
+
+        # P1 (Cold start): shared drop (Sam + Kim) followed by Sam-only residual drop must not create [charged, 0.0].
+        self.later(1000)
+        self.check(times=5)
+        self.report(2, [8, "gemini-4-hydrogen-low", 1, 1000000, 0, 0, "k1"])
+        self.report(1, [0, "gemini-4-hydrogen-low", 1, 1000000, 0, 0, "s1"])
+        self.check(0.96, 1)
+        self.later(300)
+        self.check(times=5)
+        self.check(0.94, 1)
+        self.later(800)
+        self.check()
+        use_p1 = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(use_p1["people"][self.code(2)]["used"]["Gemini"], 0.02, places=6)
+        self.assertAlmostEqual(use_p1["people"][self.code(1)]["used"]["Gemini"], 0.04, places=6)
+        costs = use_p1["costs"]["Gemini"]
+        self.assertNotIn("gemini-4-hydrogen-low", costs)
+        self.assertTrue(all(size > 0 for _, size in costs.values()))
+
+        # P1 (Warm start): shared drop followed by Sam-only residual drop must not distort existing learned rate.
+        self.later(90000)
+        self.check()
+        self.report(1, [0, "gemini-4-pro", 1, 1000000, 0, 0, "warm"])
+        self.settle(0.92, 1)
+        self.later(90000)
+        self.check()
+        before_warm = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"]
+        sam_before = before_warm[self.code(1)]["used"]["Gemini"]
+        kim_before = before_warm[self.code(2)]["used"]["Gemini"]
+        self.report(2, [8, "gemini-4-pro", 1, 1000000, 0, 0, "k2"])
+        self.report(1, [0, "gemini-4-pro", 1, 1000000, 0, 0, "s2"])
+        self.check(0.88, 1)
+        self.later(300)
+        self.check(times=5)
+        self.check(0.86, 1)
+        self.later(800)
+        self.check()
+        after_warm = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(after_warm["people"][self.code(2)]["used"]["Gemini"] - kim_before, 0.02, places=6)
+        self.assertAlmostEqual(after_warm["people"][self.code(1)]["used"]["Gemini"] - sam_before, 0.04, places=6)
+        used, size = after_warm["costs"]["Gemini"]["gemini-4-pro"]
+        self.assertAlmostEqual(used / size, 2e-8, places=11)
+
+        # P1 (Positive): single-user 2-step drop still learns exact rate and final["learned"] prunes stale IDs.
+        self.later(90000)
+        self.check()
+        self.report(1, [0, "gemini-4-hydrogen-high", 1, 1000000, 0, 0, "two1"])
+        self.check(0.85, 1)
+        self.later(120)
+        self.check(times=5)
+        self.check(0.84, 1)
+        self.later(800)
+        self.check()
+        used, size = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-hydrogen-high"]
+        self.assertAlmostEqual(used, 0.02, places=6)
+        self.assertAlmostEqual(size, 1000000, places=1)
+        self.later(90000)
+        self.check()
+        self.assertIn("two1", json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["quotas"]["Gemini"]["final"].get("learned", []))
+        self.later(2 * 86400 + 100)
+        self.check()
+        self.assertEqual(json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["quotas"]["Gemini"]["final"].get("learned", []), [])
+
+        # P1 (Pre-upgrade poisoned [used, 0.0]): resets cleanly on the next single-user drop instead of inflating rate.
+        def seed_zero_size(state):
+            state["costs"]["Gemini"]["gemini-4-pro"] = [0.015, 0.0]
+            state["quotas"]["Gemini"]["final"]["costs"]["gemini-4-pro"] = [0.015, 0.0]
+
+        self.state(seed_zero_size)
+        self.report(1, [0, "gemini-4-pro", 1, 100000, 0, 0, "heal0"])
+        self.settle(0.838, 1)
+        u, s = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-pro"]
+        self.assertAlmostEqual(u, 0.002, places=6)
+        self.assertAlmostEqual(s, 100000.0, places=1)
+        self.assertAlmostEqual(u / s, 2e-8, places=11)
+
+        # P2: corrupt gemini-weekly reset_time, huge int remaining_fraction, and unhashable id leave 3p-weekly intact.
+        (self.home / "usage.json").write_text(
+            '{"command":{"data":{"groups":[{"buckets":['
+            '{"id":"gemini-weekly","window":"weekly","remaining_fraction":' + "1" + "0" * 400 + f',"reset_time":"{RESET}"}},'
+            f'{{"id":"3p-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"{RESET}"}}'
+            ']}]}}}', encoding="utf-8")
+        out = self.run_python("-c", "import json, family_limit; print(json.dumps(family_limit.try_quota()))").stdout
+        self.assertEqual(json.loads(out), [["Gemini", 1.0, RESET], ["Claude and GPT", 0.75, RESET]])
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": [], "window": "weekly", "remaining_fraction": 0.5, "reset_time": RESET}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.75, "reset_time": RESET}]},
+        ]}}}), encoding="utf-8")
+        out = self.run_python("-c", "import json, family_limit; print(json.dumps(family_limit.read_quota()))").stdout
+        self.assertEqual(json.loads(out), [["Claude and GPT", 0.75, RESET]])
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "not-a-date"}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.75, "reset_time": RESET}]},
+        ]}}}), encoding="utf-8")
+        out = self.run_python("-c", "import json, family_limit; print(json.dumps(family_limit.read_quota()))").stdout
+        self.assertEqual(json.loads(out), [["Claude and GPT", 0.75, RESET]])
+        self.check(times=5)
+        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(use_data["misses"], 0)
+        self.assertAlmostEqual(use_data["quotas"]["Claude and GPT"]["left"], 0.75, places=6)
+        self.quota(0.838, 0.75)
+
+        # P3: malicious metadata/rows in collect() never set person["counter"] = True or dirty computers.
+        self.web.sent.clear()
+        self.add("Lee", 2, 3)
+        lee_code = self.code(3)
+        for bad in (
+            '{"use": [], "computer": "c1", "system": "Mac", "version": "abc", "state": "ok"}',
+            '{"use": [], "computer": "c2", "system": "Linux", "version": Infinity, "state": "ok"}',
+            '{"use": [], "computer": "c3", "system": "Windows", "version": true, "state": "ok"}',
+            '{"use": [], "computer": "c4", "system": "Mac", "version": 5, "state": []}',
+            '{"use": [[1e308, "gemini-4-pro", 1, 1000, 0, 0]], "computer": "c5", "system": "Mac", "version": 5, "state": "ok"}',
+            '{"use": ["not-a-list"], "computer": "c6", "system": "Mac", "version": 5, "state": "ok"}',
+        ):
+            self.web.relayed.append({"id": f"m{len(self.web.relayed)}", "time": int(time.time()),
+                                     "event": "message", "topic": lee_code, "message": bad})
+        self.check(times=1)
+        lee = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"].get(lee_code, {})
+        self.assertFalse(lee.get("counter"))
+        self.assertFalse(lee.get("computers"))
+        self.assertFalse(lee.get("requests"))
+
+        # P3 direct note_computer() defensive fallback check.
+        self.run_python("-c", (
+            "import family_limit as f\n"
+            "p = {}\n"
+            "f.note_computer(p, {'version': float('inf'), 'computer': None, 'state': [], 'system': 123}, 1000)\n"
+            "assert list(p['computers']) == ['']\n"
+            "c = p['computers']['']\n"
+            "assert (c['version'], c['state'], c['system']) == (0, 'ok', 'computer'), c\n"
+            "for v in ('abc', True, -5, float('nan'), 10**400, 1e13, 1e308):\n"
+            "    q = {}\n"
+            "    f.note_computer(q, {'version': v, 'computer': 'aa', 'state': 'ok', 'system': 'Mac'}, 1000)\n"
+            "    assert q['computers']['aa']['version'] == 0, (v, q)\n"
+        ))
+
+        # P4: atomic writes enforce 0o600 with no leftover .new files and roll back cleanly on failure.
+        self.assertEqual((self.home / "family-usage.md").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.folder / "use.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.home.glob("family-usage.md.*.new")), [])
+        self.assertEqual(list(self.folder.glob("use.json.*.new")), [])
+        self.run_python("-c", (
+            "import os, pathlib, family_limit as f\n"
+            f"target = pathlib.Path({json.dumps(str(self.home / 'atomic-check.txt'))})\n"
+            "f.write_atomic(target, 'v1')\n"
+            "f.write_atomic(target, 'v2')\n"
+            "assert target.read_text() == 'v2'\n"
+            "assert target.stat().st_mode & 0o777 == 0o600\n"
+            "orig_fsync = os.fsync\n"
+            "def boom(fd): raise OSError('disk full')\n"
+            "os.fsync = boom\n"
+            "try:\n"
+            "    f.write_atomic(target, 'v3')\n"
+            "    raise AssertionError('expected OSError')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "finally:\n"
+            "    os.fsync = orig_fsync\n"
+            "assert target.read_text() == 'v2'\n"
+            "assert target.stat().st_mode & 0o777 == 0o600\n"
+            "assert list(target.parent.glob('atomic-check.txt.*.new')) == []\n"
+        ))
+
+        # Compatibility layer: split() migrates legacy 4-tuple and 5-tuple requests and survives week reset cleanly.
+        sam_code = self.code(1)
+        now = time.time()
+
+        def inject_legacy(state):
+            state["people"][sam_code]["requests"] = [
+                [now - 60, "Gemini", "gemini-4-pro", 100000],
+                [now - 50, "Gemini", "gemini-4-pro", 100000, "keep1234"],
+                [now - 40, "Gemini", "gemini-4-pro", 100000, None],
+            ]
+
+        self.state(inject_legacy)
+        self.check(times=1)
+        reqs = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"][sam_code]["requests"]
+        self.assertEqual(len(reqs), 3)
+        self.assertTrue(all(len(r) == 5 and isinstance(r[4], str) and r[4] for r in reqs), reqs)
+        self.assertEqual(reqs[1][4], "keep1234")
+        self.end_week(60)
+        self.quota(1.0, 1.0)
+        self.check(times=1)
 
 
 if __name__ == "__main__":

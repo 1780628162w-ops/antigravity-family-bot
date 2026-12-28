@@ -121,20 +121,30 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def save(path, data):
+def write_atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".new")
     draft = Path(temp)
     try:
-        os.chmod(draft, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(data, file)
+            fd = None
+            file.write(text)
             file.flush()
             os.fsync(file.fileno())  # A power cut must not leave an empty file.
+        os.chmod(draft, 0o600)
         draft.replace(path)
-    except Exception:
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         draft.unlink(missing_ok=True)
         raise
+
+
+def save(path, data):
+    write_atomic(path, json.dumps(data))
 
 
 def hermes_setting(name):
@@ -185,17 +195,21 @@ def read_quota():
             bucket_id = bucket.get("id")
             window = str(bucket.get("window") or "weekly").lower()
             reset = bucket.get("reset_time")
-            if bucket_id not in QUOTAS or bucket.get("disabled") or window != "weekly" or not isinstance(reset, str):
+            if (not isinstance(bucket_id, str) or bucket_id not in QUOTAS or bucket.get("disabled")
+                    or window != "weekly" or not isinstance(reset, str)):
                 continue
             name = QUOTAS[bucket_id]
             if name in seen:
                 continue
             left = bucket.get("remaining_fraction")
             if left is not None:
-                if isinstance(left, bool) or not isinstance(left, (int, float)) or not math.isfinite(left):
+                if isinstance(left, bool) or not (isinstance(left, int) or isinstance(left, float) and math.isfinite(left)):
                     continue
-                left = max(0.0, min(1.0, float(left)))
-            seconds(reset)  # Validate timestamp format before accepting the bucket.
+                left = 0.0 if left <= 0 else 1.0 if left >= 1 else float(left)
+            try:
+                seconds(reset)  # Validate timestamp format before accepting the bucket.
+            except ValueError:
+                continue
             seen.add(name)
             found.append((name, left, reset))
     return found
@@ -238,7 +252,7 @@ def local_time(utc):
 def try_quota():
     try:
         return read_quota()
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError, subprocess.TimeoutExpired):
         return []
 
 
@@ -289,11 +303,10 @@ def check():
     offer_release(use, bot)
     save(USE, use)
     # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
-    out = usage_file(bot)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        f"Written by the family bot at {day_time()}. Don't edit.\n\n{overview(bot, links=False)}\n", encoding="utf-8")
-    out.chmod(0o600)
+    write_atomic(
+        usage_file(bot),
+        f"Written by the family bot at {day_time()}. Don't edit.\n\n{overview(bot, links=False)}\n",
+    )
 
 
 def usage_file(bot):
@@ -363,20 +376,29 @@ def collect(bot, use):
         if message["time"] > last["time"]:
             last = {"time": message["time"], "ids": []}
         last["ids"].append(message["id"])
-        person = record(use, message["topic"])
         try:
             report = json.loads(message["message"])
             if not isinstance(report, dict) or not isinstance(report.get("use"), list):
                 raise ValueError("not a counter report")
+            for field in ("computer", "system", "state"):
+                value = report.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"invalid {field}")
+            raw_version = report.get("version")
+            if raw_version is not None and (isinstance(raw_version, bool) or not isinstance(raw_version, (int, float))
+                                            or not math.isfinite(raw_version) or raw_version < 0 or raw_version > 10 ** 12):
+                raise ValueError("invalid version")
             rows = []
             for entry in report["use"]:
+                if not isinstance(entry, list):
+                    raise ValueError("invalid usage row")
                 minutes_ago, raw_model, *numbers = entry
                 if not isinstance(raw_model, str) or len(numbers) < 4:
                     raise ValueError("invalid usage row")
-                if isinstance(minutes_ago, bool):
-                    raise TypeError("invalid minutes_ago")
+                if isinstance(minutes_ago, bool) or not isinstance(minutes_ago, (int, float)) or not math.isfinite(minutes_ago):
+                    raise ValueError("invalid minutes_ago")
                 ago = float(minutes_ago)
-                if not math.isfinite(ago):
+                if abs(ago) > 10 ** 7:
                     raise ValueError("invalid minutes_ago")
                 parsed = []
                 for number in numbers[:4]:
@@ -386,8 +408,9 @@ def collect(bot, use):
                 model = model_name(raw_model)
                 known = str(numbers[4])[:8] if len(numbers) > 4 and numbers[4] is not None else None
                 rows.append((ago, model, *parsed, known))
-            person["counter"] = True
+            person = record(use, message["topic"])
             note_computer(person, report, message["time"])
+            person["counter"] = True
             for ago, model, count, new, cached, output, known in rows:
                 if not (count or new or cached or output):
                     continue
@@ -434,14 +457,22 @@ def quota_of(model):
 
 def note_computer(person, report, when):
     """Remembers what a counter says about itself. Old ones say nothing."""
+    raw_name = report.get("computer")
+    name = raw_name[:8] if isinstance(raw_name, str) else ""
+    raw_state = report.get("state")
+    state = raw_state if isinstance(raw_state, str) and raw_state in PROBLEMS else "ok"
+    raw_system = report.get("system")
+    system = raw_system if isinstance(raw_system, str) and raw_system in ("Mac", "Windows", "Linux") else "computer"
+    raw_version = report.get("version")
+    version = (int(raw_version)
+               if not isinstance(raw_version, bool)
+               and (isinstance(raw_version, int) or isinstance(raw_version, float) and math.isfinite(raw_version))
+               and 0 <= raw_version <= 10 ** 12 else 0)
     computers = person.setdefault("computers", {})
-    name = str(report.get("computer", ""))[:8]
-    state = report.get("state") if report.get("state") in PROBLEMS else "ok"
     before = computers.get(name, {})
     computers[name] = {
-        "system": report.get("system") if report.get("system") in ("Mac", "Windows", "Linux") else "computer",
-        "version": int(report.get("version") or 0), "state": state, "last": when,
-        "since": before["since"] if before.get("state") == state else when,
+        "system": system, "version": version, "state": state, "last": when,
+        "since": before.get("since", when) if before.get("state") == state else when,
         "told": before.get("told", "ok") if state != "ok" else "ok",
     }
     if name:
@@ -513,12 +544,14 @@ def split(readings, use):
     for name, quota in quotas.items():
         final = quota.setdefault("final", {
             "used": {code: person["used"].get(name, 0) for code, person in people.items()}, "unknown": quota["unknown"],
-            "costs": use.setdefault("costs", {}).get(name, {}), "until": quota.get("learned", quota["since"] - 61)})
+            "costs": use.setdefault("costs", {}).get(name, {}), "until": quota["since"] - 61})
         quota["drops"].sort(key=lambda drop: drop[1])
         while quota["drops"] and quota["drops"][0][1] <= now - DAY:
             charge(final, quota["drops"].pop(0), name, quota["since"], use)
         if "taken" in final:
             final["taken"] = {k: v for k, v in final["taken"].items() if k in active_ids}
+        if "learned" in final:
+            final["learned"] = [k for k in final["learned"] if k in active_ids]
         sums = copy.deepcopy(final)
         for drop in quota["drops"]:
             if drop[1] <= now - SETTLE:
@@ -528,12 +561,15 @@ def split(readings, use):
             person["used"][name] = sums["used"].get(code, 0.0)
 
 
+def max_rate(quota, model):
+    return MAX_TOKEN_COST.get(quota, 5e-7) * guess(model)
+
+
 def learned_costs(costs, quota=None):
     """Models with enough single-user weekly usage to trust their token cost, excluding stale/poisoned rates."""
-    limit = MAX_TOKEN_COST.get(quota) if quota else None
     return {
         name: cost for name, cost in costs.items()
-        if cost[0] >= LEARNED and cost[1] and (limit is None or cost[0] / cost[1] <= limit * guess(name) * (1 + 1e-9))
+        if cost[0] >= LEARNED and cost[1] and (quota is None or cost[0] / cost[1] <= max_rate(quota, name) * (1 + 1e-9))
     }
 
 
@@ -556,7 +592,7 @@ def charge(sums, drop, name, since, use):
         for request in person["requests"]:
             when, quota, model, size, number = request[:5]
             if quota == name and first <= when <= end:
-                rows.append((number, code, model, size, when > sums["until"]))
+                rows.append((number, code, model, size))
     forgotten = begin < use.get("deaf", 0) < end
     if not rows or forgotten:
         if forgotten or end <= time.time() - UNKNOWN:
@@ -564,11 +600,11 @@ def charge(sums, drop, name, since, use):
             sums["until"] = max(sums["until"], end)  # The use of that time must not count for a later drop.
         return
     known = learned_costs(sums["costs"], name)
-    costs = [token_cost(sums["costs"], model, name) * size for _, _, model, size, _ in rows]
+    costs = [token_cost(sums["costs"], model, name) * size for _, _, model, size in rows]
     # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
     taken = [sums.get("taken", {}).get(number, 0.0) for number, *_ in rows]
     total_taken = sum(taken)
-    ceilings = [MAX_TOKEN_COST.get(name, 5e-7) * guess(model) * size for _, _, model, size, _ in rows]
+    ceilings = [max_rate(name, model) * size for _, _, model, size in rows]
     max_cost = [min(ceil, ANOMALY * cost) if model in known else ceil
                 for (_, _, model, *_), cost, ceil in zip(rows, costs, ceilings)]
 
@@ -596,21 +632,29 @@ def charge(sums, drop, name, since, use):
             share = charged * open_cost / left_total
             sums["used"][code] = sums["used"].get(code, 0.0) + share
             sums["taken"][number] = before + share
-            active.append(row)
+            active.append((*row, before))
     if excess > 0 and end <= time.time() - UNKNOWN:
         sums["unknown"] += excess
 
     if not anomalous and len({(code, model) for _, code, model, *_ in active}) == 1:
         # One person worked with only one model, so this is what it really costs.
-        model = active[0][2]
-        used, size = sums["costs"].get(model, [0.0, 0.0])
-        limit = MAX_TOKEN_COST.get(name)
-        if size and limit and used / size > limit * guess(model) * (1 + 1e-9):
-            used, size = 0.0, 0.0  # Replace any poisoned pre-update learned cost.
-        if used > 0.2:
-            used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
-        # A drop can come in parts. The tokens of a request count once.
-        sums["costs"][model] = [used + charged, size + sum(size for *_, size, new in active if new)]
+        learned = set(sums.get("learned", ()))
+        if not any(before > 0 and number not in learned for number, *_, before in active):
+            model = active[0][2]
+            used, size = sums["costs"].get(model, [0.0, 0.0])
+            if used and (not size or used / size > max_rate(name, model) * (1 + 1e-9)):
+                used, size = 0.0, 0.0  # Replace any poisoned pre-update learned cost.
+            if used > 0.2:
+                used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
+            # A drop can come in parts. The tokens of a request count once.
+            add_size = sum(tokens for number, _, _, tokens, _ in active if number not in learned)
+            if add_size > 0 or size > 0:
+                sums["costs"][model] = [used + charged, size + add_size]
+                learned_list = sums.setdefault("learned", [])
+                for number, *_ in active:
+                    if number not in learned:
+                        learned.add(number)
+                        learned_list.append(number)
     sums["until"] = max(sums["until"], end)
 
 
@@ -987,7 +1031,8 @@ def start_plan(bot):
 
 def watch_plan():
     """Follows changes in the plan file, and tells the owner."""
-    bot, before = load(BOT), load(BOT)
+    bot = load(BOT)
+    before = copy.deepcopy(bot)
     file, new = Path(bot["plan"]), []
     try:
         start_plan(bot)

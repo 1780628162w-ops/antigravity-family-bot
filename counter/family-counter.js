@@ -52,7 +52,11 @@ const kind = (model) => (THIRD_PARTY.test(String(model || '')) ? 'other' : GEMIN
 const input = () => new Promise((done) => {
   let text = '';
   process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (part) => { text += part; if (parse(text)) done(parse(text)); });
+  process.stdin.on('data', (part) => {
+    text += part;
+    const data = parse(text);
+    if (data) done(data);
+  });
   process.stdin.on('end', () => done(parse(text) || {}));
   setTimeout(() => done(parse(text) || {}), 2000).unref();
 });
@@ -66,16 +70,20 @@ async function hook() {
   try {
     const event = await input();
     const model = event.modelName || 'gemini';
-    if (count(event, model)) {
+    if (count(event, model) > 0) {
       background('send'); // Antigravity never waits for the internet.
     }
     // Work that is already running may finish, with its helpers.
     const helper = event.rootConversationId && event.rootConversationId !== event.conversationId;
     if (event.hookEventName === 'PreInvocation' && !event.invocationNum && !helper) {
       // The owner may have given more Pros, or the last ones were used up since then.
-      if (paused(model) || Date.now() - changed(file('pause.json')) > SLOW_MS) await getPause(3000).catch(() => {});
-      if (paused(model)) {
-        reply = { injectSteps: [{ errorMessage: { userMessage: paused(model) } }], terminationBehavior: 'terminate' };
+      let reason = paused(model);
+      if (reason || Date.now() - changed(file('pause.json')) > SLOW_MS) {
+        await getPause(3000).catch(() => {});
+        reason = paused(model);
+      }
+      if (reason) {
+        reply = { injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: 'terminate' };
       }
     }
   } catch {
@@ -86,34 +94,32 @@ async function hook() {
 
 const background = (task) => spawn(process.execPath, [__filename, task], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
 // Short file lock so concurrent hooks (e.g. PostInvocation + Stop + hourly check) never double-count the same chat.
-function withLock(name, ms, fn) {
+function withLock(name, ms, fn, fallback) {
   const lock = file(name), end = Date.now() + ms;
-  let held = false;
   try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  while (Date.now() <= end) {
-    try {
-      if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
-    } catch {}
-    try {
-      fs.closeSync(fs.openSync(lock, 'wx'));
-      held = true;
-      break;
-    } catch {}
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  while (true) {
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock); } catch {}
+    try { fs.closeSync(fs.openSync(lock, 'wx')); break; } catch {}
+    if (Date.now() >= end) return fallback;
+    Atomics.wait(SLEEP, 0, 0, 10);
   }
   try {
     return fn();
   } finally {
-    if (held) fs.rmSync(lock, { force: true });
+    try { fs.rmSync(lock, { force: true }); } catch {}
   }
 }
 
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
-const place = (id) => file('chat-' + String(id || 'none').replace(/[^\w-]/g, ''));
+const chatKey = (id) => String(id || 'none').replace(/[^\w-]/g, '') || 'none';
+const place = (id) => file('chat-' + chatKey(id));
 const counts = (id) => ({ end: 0, line: null, step: -1, file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))) });
-const hasTokens = (row) => Boolean(row && typeof row === 'object'
-  && [row.input_tokens, row.cache_read_tokens, row.output_tokens].some((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0));
+const tokenNums = (row) => (row && typeof row === 'object' ? [row.input_tokens, row.cache_read_tokens, row.output_tokens] : []);
+const hasTokenFields = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
+const hasTokens = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n > 0);
 const parseRow = (line) => (line.includes('_tokens"') ? parse(line) : null);
 
 function fullTranscript(chat) {
@@ -126,12 +132,12 @@ function fullTranscript(chat) {
 
 // Saves the numbers of new requests as [time, model, input, cached, output].
 function count(event, model) {
-  const key = String(event.conversationId || 'none').replace(/[^\w-]/g, '');
+  const key = chatKey(event.conversationId);
   return withLock('count-' + key + '.lock', 2000, () => {
     const known = counts(event.conversationId);
     // Antigravity can name a shorter copy of the chat's file. Track full lines + step_index so nothing is counted twice.
     const chat = fullTranscript(event.transcriptPath);
-    const installSince = Number(read(file('since')));
+    const installSince = Number(read(file('since'))) || 0;
     let text = Buffer.alloc(0);
     try { text = fs.readFileSync(chat); } catch {}
     const complete = text.length ? text.subarray(0, text.lastIndexOf('\n') + 1).toString('utf8') : '';
@@ -141,7 +147,7 @@ function count(event, model) {
       start = known.end > 0 && known.end <= text.length ? text.subarray(0, known.end).toString('utf8').split('\n').length - 1 : 0;
     }
     const switched = Boolean(known.file && chat && known.file !== chat);
-    const shrunk = Boolean(text.length && start > lines.length);
+    const shrunk = Boolean(text.length && (start > lines.length || (known.line === null && known.end > text.length)));
     if (switched || shrunk) {
       start = 0;
       if (known.last) known.since = Math.max(known.since, known.last + 1);
@@ -151,18 +157,11 @@ function count(event, model) {
       known.line = lines.length;
       known.file = chat;
     }
-    if (start === 0) {
-      lines.forEach((line) => {
-        const row = parseRow(line);
-        if (hasTokens(row) && typeof row.step_index === 'number' && (Date.parse(row.created_at) || Date.now()) < installSince) {
-          known.step = Math.max(known.step, row.step_index);
-        }
-      });
-    } else if (known.step < 0) {
+    if (start > 0 && known.step < 0) {
       lines.slice(0, start).forEach((line) => {
         const row = parseRow(line);
         if (!hasTokens(row)) return;
-        if (typeof row.step_index === 'number') known.step = Math.max(known.step, row.step_index);
+        if (Number.isFinite(row.step_index)) known.step = Math.max(known.step, row.step_index);
         const ts = Date.parse(row.created_at);
         if (ts) known.last = Math.max(known.last, ts);
       });
@@ -173,7 +172,7 @@ function count(event, model) {
       .filter((row) => {
         if (!hasTokens(row)) return false;
         const ts = Date.parse(row.created_at);
-        if (typeof row.step_index === 'number') {
+        if (Number.isFinite(row.step_index)) {
           if ((ts || Date.now()) < installSince || row.step_index <= known.step) return false;
           known.step = row.step_index;
           return true;
@@ -185,20 +184,25 @@ function count(event, model) {
         Math.max(0, Number(row.input_tokens) || 0), Math.max(0, Number(row.cache_read_tokens) || 0),
         Math.max(0, Number(row.output_tokens) || 0)]);
     known.counted += rows.length;
-    known.last = Math.max(known.last, ...rows.map((row) => row[0]));
+    for (const row of rows) if (row[0] > known.last) known.last = row[0];
     // Without numbers in the file, count the request itself.
-    const anyTokens = lines.some((line) => {
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !lines.some((line) => {
       const row = parseRow(line);
-      return hasTokens(row) && (Date.parse(row.created_at) || Date.now()) >= installSince;
-    });
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !anyTokens) {
+      return hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince;
+    })) {
       rows.push([Date.now(), model, 0, 0, 0]);
       known.blank++;
     }
-    fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
-    if (rows.length) fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
+    if (rows.length) {
+      const queued = withLock('queue.lock', 2000, () => {
+        fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
+        return true;
+      }, false);
+      if (!queued) return -1;
+    }
+    if (text.length || rows.length) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
     return rows.length;
-  });
+  }, -1);
 }
 
 // Why these models are paused for this person, or nothing.
@@ -218,10 +222,10 @@ async function ask(url, options, ms) {
   return response.text();
 }
 
-const send = (rows) => ask(CONFIG.url, {
+const send = (rows, info = about()) => ask(CONFIG.url, {
   method: 'POST',
   body: JSON.stringify({
-    ...parse(about()),
+    ...parse(info),
     use: rows.map(([minute, ...rest]) => [Math.max(0, Math.round((Date.now() / 60000 - minute) * 100) / 100), ...rest]),
   }),
 }, 30000);
@@ -291,7 +295,7 @@ const state = () => {
 // Compares what Antigravity did in each chat since the last check with what was counted, and counts what was missed.
 function compare() {
   const seen = load('chats.json'), states = load('states.json');
-  const since = Number(read(file('since')));
+  const since = Number(read(file('since'))) || 0;
   let late = 0;
   chats().filter((chat) => chat.at > since && Date.now() - chat.at > IDLE_MS && chat.at !== (seen[chat.id] || {}).at)
     .sort((a, b) => a.at - b.at)
@@ -299,6 +303,7 @@ function compare() {
       const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id] };
       const { counted, blank } = counts(id);
       const missed = count({ conversationId: id, transcriptPath: transcript(folder) }, 'gemini');
+      if (missed < 0) return;
       late += missed;
       const work = {
         counted: counted - before.counted, blank: blank - before.blank, late: before.late + missed,
@@ -318,27 +323,43 @@ function compare() {
 
 async function check() {
   const lock = file('check.lock');
-  try {
-    if (Date.now() - fs.statSync(lock).mtimeMs > 120000) fs.unlinkSync(lock);
-  } catch {}
-  try {
-    fs.closeSync(fs.openSync(lock, 'wx'));
-  } catch {
-    return;
-  }
+  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
+  try { if (Date.now() - fs.statSync(lock).mtimeMs > 180000) fs.unlinkSync(lock); } catch {}
+  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; }
+  let needSend = false, handoff = false;
   try {
     fs.writeFileSync(file('checked'), '');
-    if (await update().catch(() => {})) return; // First, because an update can repair whatever is wrong below.
+    if (await update().catch(() => {})) {
+      try { fs.rmSync(lock, { force: true }); } catch {}
+      handoff = true;
+      background('updated');
+      return; // First, because an update can repair whatever is wrong below.
+    }
     await getPause(30000).catch(() => {});
     const late = compare();
-    if (late || read(file('waiting.txt')) || read(file('sending.txt')) || read(file('reported')) !== about()) await sendWaiting(true);
+    needSend = Boolean(late || read(file('waiting.txt')) || read(file('sending.txt'))
+      || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
   } finally {
-    fs.rmSync(lock, { force: true });
+    if (!handoff) try { fs.rmSync(lock, { force: true }); } catch {}
   }
+  if (needSend) await sendWaiting();
+}
+
+let computer = '';
+function computerId() {
+  if (computer) return computer;
+  const saved = read(file('computer')).trim();
+  if (/^[0-9a-f]{8}$/i.test(saved)) return (computer = saved);
+  computer = crypto.randomBytes(4).toString('hex');
+  try {
+    fs.mkdirSync(DIR, { recursive: true });
+    fs.writeFileSync(file('computer'), computer);
+  } catch {}
+  return computer;
 }
 
 // What the owner of the plan should know about this counter.
-const about = () => JSON.stringify({ computer: read(file('computer')), system: SYSTEM, version: CONFIG.version, state: state() });
+const about = () => JSON.stringify({ computer: computerId(), system: SYSTEM, version: CONFIG.version, state: state() });
 
 // ------------------------------------------------------------ Updates
 
@@ -363,8 +384,6 @@ async function update() {
     if (works(next)) {
       fs.copyFileSync(__filename, file('previous.js'));
       fs.renameSync(next, __filename);
-      fs.rmSync(file('check.lock'), { force: true });
-      background('updated');
       return true;
     }
     fs.writeFileSync(file('failed'), String(version));
@@ -375,7 +394,7 @@ async function update() {
 
 // The new version starts its work here. It can change how it runs, which may stop the check that installed it.
 async function updated() {
-  [file('states.json'), file('check.lock')].forEach((f) => fs.rmSync(f, { force: true })); // It may have repaired the problem.
+  fs.rmSync(file('states.json'), { force: true }); // It may have repaired the problem.
   register();
   await check();
 }
@@ -396,6 +415,7 @@ function works(program) {
   try {
     fs.mkdirSync(path.join(home, '.family-counter'));
     fs.writeFileSync(path.join(home, '.family-counter', 'checked'), '');
+    fs.writeFileSync(path.join(home, '.family-counter', 'pause.json'), '{}');
     const event = JSON.stringify({ hookEventName: 'PreInvocation', modelName: 'gemini', invocationNum: 0 });
     return run('hook', { HOME: home, USERPROFILE: home }, event) === '{}' && /^works/.test(run('test', {}, ''));
   } finally {
@@ -415,58 +435,62 @@ async function test() {
 // Adds up the waiting requests of each minute and model as [minute, model, requests, input, cached, output, number].
 // The bot knows a row by its random number if it gets it twice.
 function addUp() {
-  if (!fs.existsSync(file('moving.txt'))) {
-    if (!read(file('waiting.txt'))) return;
-    try { fs.renameSync(file('waiting.txt'), file('moving.txt')); } catch { return; }
-  }
-  const sums = {};
-  read(file('moving.txt')).split('\n').map(parse).filter(Boolean).forEach(([time, model, ...tokens]) => {
-    const bucket = Math.floor(time / 60000), exact = Math.round(time / 600) / 100, name = String(model).slice(0, 40);
-    const sum = (sums[bucket + '\n' + name] = sums[bucket + '\n' + name]
-      || [exact, name, 0, 0, 0, 0, crypto.randomBytes(4).toString('hex')]);
-    sum[0] = Math.min(sum[0], exact);
-    sum[2]++;
-    tokens.slice(0, 3).forEach((number, i) => { sum[i + 3] += Number(number) || 0; });
-  });
-  if (Object.keys(sums).length) {
-    fs.appendFileSync(file('sending.txt'), Object.values(sums).map((sum) => JSON.stringify(sum) + '\n').join(''));
-  }
-  fs.rmSync(file('moving.txt'), { force: true });
+  const drain = () => {
+    const sums = {};
+    read(file('moving.txt')).split('\n').map(parse)
+      .filter((r) => Array.isArray(r) && Number.isFinite(r[0]) && typeof r[1] === 'string')
+      .forEach(([time, model, ...tokens]) => {
+        const bucket = Math.floor(time / 60000), exact = Math.round(time / 600) / 100, name = model.slice(0, 40);
+        const sum = (sums[bucket + '\n' + name] = sums[bucket + '\n' + name]
+          || [exact, name, 0, 0, 0, 0, crypto.randomBytes(4).toString('hex')]);
+        sum[0] = Math.min(sum[0], exact);
+        sum[2]++;
+        tokens.slice(0, 3).forEach((number, i) => { sum[i + 3] += Number(number) || 0; });
+      });
+    const out = Object.values(sums);
+    if (out.length) fs.appendFileSync(file('sending.txt'), out.map((sum) => JSON.stringify(sum) + '\n').join(''));
+    fs.rmSync(file('moving.txt'), { force: true });
+    return out.length;
+  };
+  if (fs.existsSync(file('moving.txt')) && drain()) return;
+  const moved = withLock('queue.lock', 2000, () => {
+    if (!read(file('waiting.txt'))) return false;
+    try { fs.renameSync(file('waiting.txt'), file('moving.txt')); return true; } catch { return false; }
+  }, false);
+  if (moved) drain();
 }
 
 // Waits a little, then sends all the use of that time in one go.
-async function sendWaiting(news) {
+async function sendWaiting() {
   const lock = file('send.lock');
-  try {
-    if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock);
-  } catch {}
-  try {
-    fs.closeSync(fs.openSync(lock, 'wx'));
-  } catch {
-    return; // Another one is already waiting.
-  }
+  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
+  try { if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock); } catch {}
+  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; } // Another one is already waiting.
   try {
     do {
       const today = new Date().toISOString().slice(0, 10);
       const [day, sent] = read(file('sent')).split(' ');
-      const already = day === today ? Number(sent) : 0;
+      const already = day === today ? Number(sent) || 0 : 0;
       await getPause(30000).catch(() => {});
       await wait(already < 120 ? BATCH_MS : SLOW_MS);
       fs.utimesSync(lock, new Date(), new Date());
       addUp();
-      const rows = read(file('sending.txt')).split('\n').filter(parse);
-      if (!rows.length && !news) return;
+      const rows = read(file('sending.txt')).split('\n').filter((line) => {
+        const r = parse(line);
+        return Array.isArray(r) && Number.isFinite(r[0]);
+      });
+      if (!rows.length && read(file('sending.txt'))) try { fs.writeFileSync(file('sending.txt'), ''); } catch {}
       const now = about();
-      await send(rows.slice(0, ROWS).map(parse));
+      if (!rows.length && read(file('reported')) === now) return;
+      await send(rows.slice(0, ROWS).map(parse), now);
       fs.writeFileSync(file('reported'), now);
-      news = false;
       fs.writeFileSync(file('sending.txt'), rows.slice(ROWS).map((row) => row + '\n').join(''));
       fs.writeFileSync(file('sent'), today + ' ' + (already + 1));
-    } while (read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt')));
+    } while (read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
   } catch {
     // Not sent. The numbers stay in sending.txt and go with the next request.
   } finally {
-    fs.rmSync(lock, { force: true });
+    try { fs.rmSync(lock, { force: true }); } catch {}
   }
 }
 
@@ -488,10 +512,6 @@ function write(f, text) {
   return true;
 }
 
-const schtasks = (args) => process.env.FAMILY_COUNTER_TEST
-  ? (fs.appendFileSync(process.env.FAMILY_COUNTER_TEST, args.join(' ') + '\n'), { status: 0 })
-  : spawnSync('schtasks', args, { windowsHide: true });
-
 // Makes Antigravity run the counter, and the computer the check.
 function register() {
   const hooks = readHooks();
@@ -511,7 +531,7 @@ function register() {
     }
   } else if (process.platform === 'win32') {
     // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
-    const minute = String(parseInt(read(file('computer')), 16) % 60).padStart(2, '0');
+    const minute = String((parseInt(computerId(), 16) || 0) % 60).padStart(2, '0');
     const task = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
       + '<Triggers><TimeTrigger><Repetition><Interval>PT1H</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
       + ':00</StartBoundary></TimeTrigger></Triggers><Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
@@ -520,7 +540,7 @@ function register() {
       + escape('--headless cmd /c ""' + file('run.cmd') + '" check"') + '</Arguments></Exec></Actions></Task>';
     if (read(file('task')) !== task) {
       fs.writeFileSync(file('task.xml'), '\ufeff' + task, 'utf16le');
-      const made = schtasks(['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')]);
+      const made = spawnSync('schtasks', ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
       if (made.status === 0) fs.writeFileSync(file('task'), task);
     }
   }
@@ -528,7 +548,7 @@ function register() {
 
 function stopTask() {
   if (process.platform === 'darwin') spawnSync('launchctl', ['bootout', 'gui/' + process.getuid() + '/' + TASK]);
-  if (process.platform === 'win32') schtasks(['/Delete', '/F', '/TN', TASK]);
+  if (process.platform === 'win32') spawnSync('schtasks', ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
 }
 
 // Antigravity runs this. It has its own Node.js inside, so nobody has to install that.
@@ -559,7 +579,7 @@ async function setUp() {
   const hooks = readHooks();
   fs.mkdirSync(DIR, { recursive: true });
   fs.chmodSync(DIR, 0o700); // The counter holds this person's code.
-  if (!read(file('computer'))) fs.writeFileSync(file('computer'), crypto.randomBytes(4).toString('hex'));
+  computerId();
   try {
     await send([]);
   } catch (err) {
