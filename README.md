@@ -99,14 +99,14 @@ Both lines were tried on real computers, a Mac and a PC with Windows.
 
 ## How the split works
 
-Google reports how much of the weekly quota is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every 3 minutes, the bot reads what is left and splits each drop between the people who worked around that time.
+Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every 3 minutes, the bot reads the weekly quotas only (never the 5-hour limits) and splits each drop between the people who worked around that time.
 
 - **Big jobs count more.** A cached input token counts as a tenth of a new one, and an output token as six, like in Google's prices for Gemini Pro.
-- **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time.
-- **One Pro is a twentieth of the plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. In the first week a Pro is smaller, because shares start from what is left at the first reading. After each reset, they start from the full quota.
+- **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time. First-party Antigravity models (`auto`, `Orchestrator`, `Neon`, `Carbon`, `Hydrogen`, `Helium`, `Argon`, `Genie`) are counted under Gemini; third-party models (`Claude`, `GPT`) are counted under Claude and GPT.
+- **One Pro is always a twentieth (5%) of the weekly plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. Even if the bot starts mid-week, a Pro keeps its real size and usage from before the bot started is shown separately rather than shrinking anyone's Pros.
 - **Shares are 15 to 30 minutes behind.** Google's number often drops by 1% for a few minutes and comes back, so the bot waits until a drop stays. What Google gives back later comes off the newest use. The counters report every 3 minutes, and every 10 minutes after about 6 hours of work in a day, to stay within the relay's daily limit.
 - **A late report corrects the last day.** A computer can be closed or offline for hours, so the bot splits the last 24 hours again at every check.
-- **Use without a counter** gets its own "Unknown" line after about 2 hours and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If someone else is working at that moment, it is counted as theirs.
+- **Use without a counter** gets its own "Unknown" line after about 2 hours and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If a drop is far larger than the counted tokens can plausibly explain, counted people only pay up to their expected share and the rest waits for late counters or becomes "Unknown".
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
 - **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use shows up as "Unknown". If the counter has a problem, Antigravity carries on as normal.
 - **What people write in Antigravity stays private.** The counter looks in Antigravity's chat files for the token numbers. It sends the time, the name of the model and the numbers. About itself, it sends a random name for the computer, the system, its version and if it works. They travel through [ntfy.sh](https://ntfy.sh), a free public relay, under a long random name.
@@ -166,7 +166,7 @@ rm -r ~/.hermes/profiles/family-agent/family-limit
 ## Good to know
 
 - **Gemini has one weekly quota, and Claude and GPT share another.** They reset at different times, so each has its own weekly total.
-- **The shorter 5-hour limits are not included.** `agy usage` shows those.
+- **Only the weekly quotas are counted; the shorter 5-hour limits are strictly ignored.** `agy usage` shows both, and the bot only reads `gemini-weekly` and `3p-weekly`.
 
 ## Report or fix a bug
 
@@ -180,3 +180,8 @@ To fix something yourself, fork the repository, make the change, run the tests a
 - `agent/SOUL.md`: the instructions for `family-agent`
 - `counter/family-counter.js`: the counter for each person's computers
 - `test/test_family_limit.py`: the tests. Run them with `python3 -m unittest discover test`. They need Node.js.
+
+## Contributors
+
+- [@hiworldlain](https://github.com/hiworldlain) — project creator and maintainer
+- [@1780628162w-ops](https://github.com/1780628162w-ops) — counter accuracy, quota attribution, and cross-platform reliability

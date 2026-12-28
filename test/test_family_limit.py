@@ -184,7 +184,7 @@ class FamilyLimitTest(unittest.TestCase):
 
     def use(self, chat, gemini, other=0, minutes_ago=0):
         """Requests of the same size."""
-        self.report(chat, *[[minutes_ago, model, count, 10000 * count, 0, 0]
+        self.report(chat, *[[minutes_ago, model, count, 1000000 * count, 0, 0]
                             for model, count in (("gemini-4-pro", gemini), ("claude-opus-5", other)) if count])
 
     def pause(self, chat):
@@ -522,7 +522,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.add("Sam", 5, 1)
         self.add("Kim", 5, 2)
         # Google can be some minutes late, so the use before a drop can belong to it. But Sam's was paid already.
-        for chat, tokens, left, number in ((1, 100000, 0.95, "a"), (2, 10000, 0.945, "b"), (2, 10000, 0.94, "c")):
+        for chat, tokens, left, number in ((1, 1000000, 0.95, "a"), (2, 100000, 0.945, "b"), (2, 100000, 0.94, "c")):
             self.report(chat, [0, "gemini-4-pro", 1, tokens, 0, 0, number])
             self.check(left, 1)
             self.later(200)
@@ -540,24 +540,24 @@ class FamilyLimitTest(unittest.TestCase):
             self.say(1, "/usage")
             return int(re.search(r"Gemini: .*used \((\d+)%\)", self.answers(1)[0][1]).group(1))
 
-        # Shares start from the half that was left: 2 of 20 Pros are 5% of the plan.
+        # Starting mid-week keeps 1 Pro = 5% of the weekly plan (2 Pros = 10% of the plan, never shrunk).
         # Google shows the use in two steps, and both are Sam's.
         self.use(1, 1)
         self.check(0.495, 1)
         self.settle(0.49, 1)
-        self.assertEqual(percent(), 20)
+        self.assertEqual(percent(), 10)
         self.say(1, "/usage")
-        self.assertIn("Until the first reset a Pro is smaller", self.answers(1)[0][1])
+        self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
 
         # A counter can find use later, in its check every hour.
         self.later(1000)
         self.check()
         self.settle(0.48, 1)
-        self.assertEqual(percent(), 20)
+        self.assertEqual(percent(), 10)
         self.later(4000)
         self.use(1, 1, minutes_ago=85)
         self.check()
-        self.assertEqual(percent(), 40)
+        self.assertEqual(percent(), 20)
         self.answers(0)
 
         # A report that comes even later corrects the last day, also what an older bot has saved. Here, two thirds of that
@@ -569,19 +569,19 @@ class FamilyLimitTest(unittest.TestCase):
         self.add("Kim", 2, 2)
         self.use(2, 2, minutes_ago=85)
         self.check()
-        self.assertEqual(percent(), 26)
+        self.assertEqual(percent(), 13)
         self.web.sent.clear()
 
         # A report counts once, also if the counter sends it again. Someone who is taken out still pays for their use.
-        self.report(2, [85, "gemini-4-pro", 1, 10000, 0, 0, "abcd"])
-        self.report(2, [86, "gemini-4-pro", 1, 10000, 0, 0, "abcd"])
+        self.report(2, [85, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
+        self.report(2, [86, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
         self.check()
-        self.assertEqual(percent(), 25)
+        self.assertEqual(percent(), 12)
         self.say(OWNER, "/remove Kim")
         self.check()
         self.say(OWNER, "/usage")
-        self.assertIn("\n- Taken out of the plan: 0.3 Pros\n", self.answers(2)[1][1])
-        self.assertEqual(percent(), 25)
+        self.assertIn("\n- Taken out of the plan: 0.2 Pros\n", self.answers(2)[1][1])
+        self.assertEqual(percent(), 12)
 
         # After 2 hours, use that no counter reports is Unknown. Nobody is charged or asked.
         self.later(1000)
@@ -591,9 +591,11 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertNotIn("Unknown", self.answers(1)[0][1])
         self.later(7000)
         self.check()
-        self.assertEqual(percent(), 25)
+        self.assertEqual(percent(), 12)
         self.say(OWNER, "/usage")
-        self.assertIn("\n- Unknown, used without a counter: 1.2 Pros\n", self.answers(1)[0][1])
+        owner_view = self.answers(1)[0][1]
+        self.assertIn("\n- Unknown, used without a counter: 0.6 Pros\n", owner_view)
+        self.assertIn("\n- Used before I started counting: 10 Pros\n", owner_view)
 
         # Google's number can drop for a few minutes and come back. That is nobody's use.
         self.later(1000)
@@ -603,17 +605,17 @@ class FamilyLimitTest(unittest.TestCase):
             self.check(jump, 1, times=readings)
             self.later(180)
         self.settle()
-        self.assertEqual(percent(), 25)
+        self.assertEqual(percent(), 12)
 
         # What Google gives back comes off the newest use, so all shares together are always what is really used.
         self.later(1000)
         self.check(0.47, 1)
         self.say(OWNER, "/usage")
-        self.assertIn("\n- Unknown, used without a counter: 0.4 Pros\n", self.answers(1)[0][1])
-        self.use(1, 1)
-        self.settle(0.455, 1)
+        self.assertIn("\n- Unknown, used without a counter: 0.2 Pros\n", self.answers(1)[0][1])
+        self.use(1, 4)
+        self.settle(0.43, 1)
         self.assertEqual([chat for chat, _ in self.answers(2)], [OWNER, 1])
-        self.assertEqual(percent(), 55)
+        self.assertEqual(percent(), 52)
 
         # A broken report changes nothing.
         for report in ("[]", "hi", '{"use": 5}', '{"use": [[0, "gemini", 1, Infinity, 1, 1]]}',
@@ -740,17 +742,17 @@ class FamilyLimitTest(unittest.TestCase):
             return [round(people.get(self.code(chat), {}).get("used", {}).get("Gemini", 0) * 400) for chat in (1, 2)]
 
         # At first, only the tokens count: new input once, cached input a tenth, and output 6 times.
-        self.assertEqual(used(0.04, (1, [0, light, 5, 10000, 100000, 10000]), (2, [0, heavy, 1, 20000, 0, 0])), [13, 3])
-        self.assertEqual(used(0.04, (1, [0, "gemini-4-flash", 1, 30000, 0, 0]), (2, [0, light, 1, 10000, 0, 0])), [7, 9])
+        self.assertEqual(used(0.04, (1, [0, light, 5, 1000000, 10000000, 1000000]), (2, [0, heavy, 1, 2000000, 0, 0])), [13, 3])
+        self.assertEqual(used(0.04, (1, [0, "gemini-4-flash", 1, 3000000, 0, 0]), (2, [0, light, 1, 1000000, 0, 0])), [7, 9])
 
         # When one person works with one model, the bot learns that model's real cost. Here, heavy costs 3 times as much.
-        self.assertEqual(used(0.02, (1, [0, light, 1, 20000, 0, 0])), [8, 0])
-        self.assertEqual(used(0.03, (2, [0, heavy, 1, 10000, 0, 0])), [0, 12])
-        self.assertEqual(used(0.04, (1, [0, light, 1, 10000, 0, 0]), (2, [0, heavy, 1, 10000, 0, 0])), [4, 12])
+        self.assertEqual(used(0.02, (1, [0, light, 1, 2000000, 0, 0])), [8, 0])
+        self.assertEqual(used(0.03, (2, [0, heavy, 1, 1000000, 0, 0])), [0, 12])
+        self.assertEqual(used(0.04, (1, [0, light, 1, 1000000, 0, 0]), (2, [0, heavy, 1, 1000000, 0, 0])), [4, 12])
 
         # Everyone's tokens of the week are kept for each model. An hour before the reset, the owner gets the total once.
         self.say(OWNER, "/usage")
-        line = f"{light}: 7 requests, 40,000 new, 100,000 cached and 10,000 output tokens"
+        line = f"{light}: 7 requests, 4,000,000 new, 10,000,000 cached and 1,000,000 output tokens"
         self.assertIn("\n- Sam: 1.6 of 5 Pros (31%)\n- Kim: 1.8 of 5 Pros (36%)\n", self.answers(1)[0][1])
         self.end_week(-7200)
         self.check()
@@ -770,18 +772,19 @@ class FamilyLimitTest(unittest.TestCase):
         # Shared times teach nothing.
         def costs():
             found = json.loads((self.folder / "use.json").read_text())["costs"]["Gemini"]
-            return {model: round(used / size * 1e6, 3) for model, (used, size) in found.items()}
+            return {model: round(used / size * 1e8, 3) for model, (used, size) in found.items()}
 
         self.assertEqual(costs(), {light: 1, heavy: 3})
-        # A new model can cost much more than the others. But if one that the bot knows seems to, someone without a counter worked.
-        self.assertEqual(used(0.04, (1, [0, "gemini-4-carbon-high", 1, 2000, 0, 0])), [16, 0])
+        # A new model can cost much more than the others. But if one that the bot knows seems to, someone without a counter worked,
+        # so Sam only pays their expected cost and the excess goes to Unknown.
+        self.assertEqual(used(0.04, (1, [0, "gemini-4-carbon-high", 1, 200000, 0, 0])), [16, 0])
         self.assertEqual(costs()["gemini-4-carbon-high"], 20)
-        used(0.05, (1, [0, light, 1, 100, 0, 0]))
-        self.assertLess(costs()[light], 1.02)
+        self.assertEqual(used(0.05, (1, [0, light, 1, 10000, 0, 0])), [0, 0])
+        self.assertEqual(costs()[light], 1)
         # What comes too late for the drop that became Unknown doesn't pay for the next one.
         used(0.03)
-        self.report(1, [60 * 26, light, 1, 30000, 0, 0])
-        self.assertEqual(used(0.01, (2, [0, light, 1, 10000, 0, 0])), [0, 4])
+        self.report(1, [60 * 26, light, 1, 3000000, 0, 0])
+        self.assertEqual(used(0.01, (2, [0, light, 1, 1000000, 0, 0])), [0, 4])
 
     def test_problem_with_the_shares(self):
         self.setup_bot("7:new")
@@ -1105,12 +1108,12 @@ class FamilyLimitTest(unittest.TestCase):
         # It sends the numbers of each request once, and nothing from before it was set up.
         write(9, "gemini-4-pro", 5000, 0, 5)
         self.assertEqual(hook("PreInvocation"), {})
-        write(-0.1, "gemini-4-pro", 1000, 20, 3)
+        write(-0.1, "gemini-4-pro", 1000000, 20000, 3000)
         self.assertEqual(hook("PostInvocation"), {})
         write(-0.1, "claude-opus-5", 300, 0, 4)
         self.assertEqual(hook("Stop"), {})
         self.assertEqual(hook("Stop"), {})
-        self.assertEqual(wait_for(2), [["claude-opus-5", 1, 300, 0, 4], ["gemini-4-pro", 1, 1000, 20, 3]])
+        self.assertEqual(wait_for(2), [["claude-opus-5", 1, 300, 0, 4], ["gemini-4-pro", 1, 1000000, 20000, 3000]])
         # Without numbers, it counts the request.
         hook("PostInvocation", transcriptPath="")
         self.assertEqual(wait_for(3)[1], ["gemini-4-pro", 1, 0, 0, 0])
@@ -1352,6 +1355,229 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual([chat for chat, _ in sent], [2, 2, OWNER])
         self.assertIn("I sent the file with the steps to Kim.", sent[2][1])
         self.assertTrue(self.web.files[2].endswith("// newest\n"))
+
+    def test_simple_chat_does_not_absorb_uncounted_drop(self):
+        # Mid-week start at 50% left, giving Lin 2 Pros.
+        self.quota(0.5, 1)
+        self.start_bot()
+        self.add("Lin", 2, 1)
+
+        # 1. Cold start: Lin sends one simple chat (~4,200 weighted tokens), while an uncounted source
+        # (e.g. Remote Agent or another PC without a counter) drops gemini-weekly by 2% (0.4 Pros).
+        self.report(1, [0, "gemini-4-pro", 1, 3000, 0, 200, "chat1"])
+        self.settle(0.48, 1)
+        self.web.sent.clear()
+        self.say(1, "/usage")
+        self.assertIn("Gemini: 0 of 2 Pros used (0%), 2 Pros left (100%)", self.answers(1)[0][1])
+        self.say(OWNER, "/usage")
+        owner_early = self.answers(1)[0][1]
+        self.assertIn("- Lin: 0 of 2 Pros (0%)", owner_early)
+        self.assertIn("- New, waits for the counters: 0.4 Pros", owner_early)
+        self.assertNotIn("Unknown", owner_early)
+
+        # After 2 hours with no other counter reporting, the unexplained 0.4 Pros moves to Unknown, and
+        # learned costs are NOT poisoned by the anomalous drop.
+        self.later(7500)
+        self.check()
+        self.say(OWNER, "/usage")
+        owner_late = self.answers(1)[0][1]
+        self.assertIn("- Lin: 0 of 2 Pros (0%)", owner_late)
+        self.assertIn("- Unknown, used without a counter: 0.4 Pros", owner_late)
+        self.assertIn("- Used before I started counting: 10 Pros", owner_late)
+        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertNotIn("gemini-4-pro", use_data.get("costs", {}).get("Gemini", {}))
+
+        # 2. Poisoned legacy cost from an older bot is ignored and healed by clean usage.
+        def poison(state):
+            state.setdefault("costs", {}).setdefault("Gemini", {})["gemini-4-pro"] = [0.02, 3000]
+            state["quotas"]["Gemini"]["final"]["costs"]["gemini-4-pro"] = [0.02, 3000]
+        self.state(poison)
+        self.later(1000)
+        self.report(1, [0, "gemini-4-pro", 20, 1000000, 0, 0, "work1"])
+        self.settle(0.47, 1)  # 1% real weekly drop = 0.2 real Pros (never doubled to 0.4 Pros mid-week!).
+        self.say(1, "/usage")
+        self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
+        healed = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-pro"]
+        self.assertAlmostEqual(healed[0] / healed[1], 1e-8, places=10)
+
+        # 3. Warm start: with gemini-4-pro learned at 1e-8/token, a 30,000-token chat (expected 0.0003)
+        # cannot absorb an uncounted 2% (0.4 Pro) drop.
+        self.later(1000)
+        self.report(1, [0, "gemini-4-pro", 3, 24000, 0, 1000, "chat2"])
+        self.settle(0.45, 1)
+        self.later(7500)
+        self.check()
+        self.web.sent.clear()
+        self.say(1, "/usage")
+        self.assertIn("Gemini: 0.2 of 2 Pros used (11%), 1.8 Pros left (89%)", self.answers(1)[0][1])
+        self.say(OWNER, "/usage")
+        self.assertIn("- Unknown, used without a counter: 0.8 Pros", self.answers(1)[0][1])
+
+        # 4. Hours-old chat (4h ago) is NOT swept in by a <= ROUNDING (1%) uncounted drop.
+        self.later(1000)
+        self.report(1, [0, "gemini-4-pro", 1, 500000, 0, 0, "oldchat"])
+        self.check()
+        self.later(4 * 3600)
+        self.check()  # Bot is running and sees 0.45 unchanged 4h later, right before the uncounted drop.
+        self.settle(0.44, 1)
+        self.later(7500)
+        self.check()
+        self.say(1, "/usage")
+        self.assertIn("Gemini: 0.2 of 2 Pros used (11%), 1.8 Pros left (89%)", self.answers(1)[0][1])
+
+    def test_weekly_only_ignores_five_hour_limits(self):
+        def write_usage(g_week, g_5h, c_week, c_5h, reset_5h="2027-01-01T05:00:00Z"):
+            (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+                {"buckets": [
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": g_5h, "reset_time": reset_5h},
+                    {"id": "gemini-weekly", "window": "5h", "remaining_fraction": 0.0, "reset_time": reset_5h},
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": g_week, "reset_time": RESET}]},
+                {"buckets": [
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": c_5h, "reset_time": reset_5h},
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": c_week, "reset_time": RESET}]},
+            ]}}}))
+
+        write_usage(1.0, 1.0, 1.0, 1.0)
+        self.start_bot()
+        self.add("Lin", 2, 1)
+        self.report(1, [0, "gemini-4-pro", 1, 3000, 0, 200, "c1"])
+
+        # Rapidly drain and reset both 5-hour quotas multiple times while weekly stays untouched.
+        for g_5h, c_5h in ((0.6, 0.5), (0.0, 0.0), (1.0, 1.0), (0.2, 0.1)):
+            write_usage(1.0, g_5h, 1.0, c_5h)
+            self.check()
+            self.later(800)
+            self.check()
+        self.answers(0)
+        self.say(1, "/usage")
+        reply = self.answers(1)[0][1]
+        self.assertIn("Gemini: 0 of 2 Pros used (0%), 2 Pros left (100%)", reply)
+        self.assertIn("Claude and GPT: 0 of 2 Pros used (0%), 2 Pros left (100%)", reply)
+        self.assertIsNone(self.pause(1))
+
+        # Only real weekly quota drops count.
+        self.report(1, [0, "Orchestrator (Neon)", 10, 1000000, 0, 0, "w1"])
+        write_usage(0.99, 0.05, 1.0, 0.0)
+        self.settle()
+        self.say(1, "/usage")
+        self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
+
+    def test_counter_accuracy_locking_and_first_party_models(self):
+        self.install_counter()
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(product / "conversations/real.db")) as base:
+            base.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+            base.executemany("INSERT INTO gen_metadata VALUES (?, 'x', 1)", [[0], [1]])
+            base.commit()
+        logs = product / "brain/real/.system_generated/logs"
+        logs.mkdir(parents=True)
+        compact = logs / "transcript.jsonl"
+        full = logs / "transcript_full.jsonl"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+
+        # Step 0 pre-setup, step 1 real Gemini model, step 2 tool args mentioning "input_tokens".
+        step0 = {"step_index": 0, "type": "PLANNER_RESPONSE", "created_at": old_iso,
+                 "model": "gemini-4-carbon-high", "input_tokens": 9999, "cache_read_tokens": 0, "output_tokens": 99}
+        step1 = {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+                 "model": "gemini-4-carbon-high", "input_tokens": 600000, "cache_read_tokens": 40000, "output_tokens": 800}
+        step2_compact = {"step_index": 2, "type": "GENERIC", "created_at": now_iso,
+                         "tool_calls": [{"name": "check", "args": {"input_tokens": 55555}}], "content": "short"}
+        step2_full = {**step2_compact, "content": "x" * 20000}
+
+        # Initially only compact exists; then full appears later -> switch must NOT re-count step 1.
+        compact.write_text("\n".join(map(json.dumps, [step0, step1, step2_compact])) + "\n", encoding="utf-8")
+        # Fire PostInvocation and Stop concurrently to verify per-chat lock prevents double-counting!
+        command = json.loads(self.hooks.read_text())["family-counter"]["Stop"][0]["command"]
+        procs = []
+        for ev in ("PostInvocation", "Stop"):
+            payload = json.dumps({"hookEventName": ev, "modelName": "auto", "conversationId": "real",
+                                  "rootConversationId": "real", "transcriptPath": str(compact), "invocationNum": 0})
+            p = subprocess.Popen(command, shell=True, env=self.sam_env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            procs.append((p, payload))
+        for p, payload in procs:
+            out, _ = p.communicate(payload, timeout=15)
+            self.assertEqual(json.loads(out), {})
+        self.assertEqual(self.wait_for(1), [["gemini-4-carbon-high", 1, 600000, 40000, 800]])
+
+        # Now full transcript appears + compaction shrinks compact + step 3 arrives on Orchestrator (Neon).
+        step3 = {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+                 "model": "Orchestrator (Neon)", "input_tokens": 500000, "cache_read_tokens": 0, "output_tokens": 500}
+        compact.write_text("\n".join(map(json.dumps, [step0, step1, {"step_index": 2, "content": ""}, step3])) + "\n", encoding="utf-8")
+        full.write_text("\n".join(map(json.dumps, [step0, step1, step2_full, step3])) + "\n", encoding="utf-8")
+        self.assertEqual(self.hook("PostInvocation", compact, model="auto", conversationId="real"), {})
+        self.assertEqual(self.wait_for(2), [["Orchestrator (Neon)", 1, 500000, 0, 500], ["gemini-4-carbon-high", 1, 600000, 40000, 800]])
+        before = len(self.reports())
+        self.node(self.installed, "check")
+        self.assertEqual(self.reports()[before:], [], "no missed work and state stays ok")
+
+        # Gemini reaches 100% -> first-party models pause (auto, Orchestrator (Neon), Helium), while third-party
+        # models (Claude and Orchestrator with Claude) do NOT pause.
+        self.settle(0.85, 1)
+        self.answers(3)
+        self.node(self.installed, "check")  # Counter fetches the updated pause state from the relay.
+        self.assertEqual(self.hook("PreInvocation", compact, model="auto", conversationId="p1",
+                                   rootConversationId="p1")["terminationBehavior"], "terminate")
+        self.assertEqual(self.hook("PreInvocation", compact, model="Orchestrator (Neon)", conversationId="p2",
+                                   rootConversationId="p2")["terminationBehavior"], "terminate")
+        self.assertEqual(self.hook("PreInvocation", compact, model="Helium", conversationId="p3",
+                                   rootConversationId="p3")["terminationBehavior"], "terminate")
+        self.assertEqual(self.hook("PreInvocation", compact, model="Orchestrator (Claude Opus 5.5)", conversationId="p4",
+                                   rootConversationId="p4"), {})
+        self.assertEqual(self.hook("PreInvocation", compact, model="claude-opus-5", conversationId="p5",
+                                   rootConversationId="p5"), {})
+
+    def test_sequential_shares_rebate_and_week_boundaries(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.add("Kim", 5, 2)
+
+        # Case-insensitive duplicate folding in /add.
+        self.say(OWNER, "/add Sam 3，sam 5、")
+        self.assertIn("Sam has 5 Pros", self.answers(1)[0][1])
+
+        # Finalized drop (>24h old) followed by Google rebate must NOT double-charge when quota drops back to old low.
+        self.report(1, [0, "gemini-4-pro", 10, 1000000, 0, 0, "f1"])
+        self.settle(0.95, 1)
+        self.later(90000)
+        self.check()
+        self.web.sent.clear()
+        self.check(0.97, 1)  # Rebate after drops are already finalized.
+        self.report(2, [0, "gemini-4-pro", 1, 200000, 0, 0, "f2"])
+        self.settle(0.95, 1)  # Returning to 0.95 must not re-charge 0.02!
+        self.say(OWNER, "/usage")
+        owner_view = self.answers(1)[0][1]
+        self.assertIn("- Sam: 1 of 5 Pros (20%)", owner_view)
+        self.assertIn("- Kim: 0 of 5 Pros (0%)", owner_view)
+
+        # Empty -> rebate -> empty notifies members both times.
+        self.check(0, 1)
+        self.assertTrue(any("nothing left in the family plan" in text for chat, text in self.answers(3) if chat == 2))
+        self.check(0.15, 1)
+        self.web.sent.clear()
+        self.check(0, 1)
+        self.assertTrue(any("nothing left in the family plan" in text for chat, text in self.answers(3) if chat == 2))
+
+        # Weekly reset with single-reading checks does not revert to Week 1's readings and preserves Week 2 tokens.
+        self.later(1000)
+        self.end_week(60)
+        self.report(1, [30, "gemini-4-pro", 1, 99000, 0, 0, "w1late"])
+        self.report(2, [0, "Orchestrator (Neon)", 10, 1000000, 0, 0, "w2fresh"])
+        self.quota(1.0, 1.0)
+        self.check(times=1)
+        self.quota(0.90, 1.0)
+        for _ in range(6):
+            self.check(times=1)
+        self.later(800)
+        self.check(times=1)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        after_reset = self.answers(1)[0][1]
+        self.assertIn("- Kim: 2 of 5 Pros (40%)", after_reset)
+        self.assertIn("orchestrator-neon: 10 requests, 1,000,000 new", after_reset)
+        self.assertNotIn("99,000 new", after_reset)
 
 
 if __name__ == "__main__":

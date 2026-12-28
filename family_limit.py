@@ -28,6 +28,7 @@ import hashlib
 import html
 import http.client
 import json
+import math
 import os
 import plistlib
 import queue
@@ -59,8 +60,8 @@ SERVICE = "family-limit.bot"
 TELEGRAM = os.environ.get("FAMILY_LIMIT_TELEGRAM") or "https://api.telegram.org"
 RELAY = os.environ.get("FAMILY_LIMIT_RELAY") or "https://ntfy.sh"  # Carries the counts to this computer.
 TITLE = "Our Antigravity family plan"
-PROS = 20  # Every Pro is one twentieth of the plan.
-QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}
+PROS = 20  # Every Pro is one twentieth of the weekly plan.
+QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}  # Only weekly quotas; 5-hour limits are never counted.
 WAIT_SECONDS = 5
 CHECK_SECONDS = float(os.environ.get("FAMILY_LIMIT_CHECK_SECONDS") or 180)
 AGENT_SECONDS = 90
@@ -75,6 +76,11 @@ CACHED, OUTPUT = 0.1, 6  # What these tokens cost next to an input token, as in 
 UNMEASURED = 10000  # The tokens of a request without numbers.
 ROUNDING = 0.015  # Google can show a small use later, together with the next one. A bigger drop is new use.
 LEARNED = 0.01  # The part of the plan that a model must have used before its learned cost counts.
+ANOMALY = 4  # If a drop exceeds this multiple of learned cost, uncounted work happened too.
+MAX_TOKEN_COST = {  # Upper bound on weekly quota fraction per weighted token before a model's cost is learned.
+    "Gemini": 2e-7,          # At least 5M weighted tokens per full 20-Pro week.
+    "Claude and GPT": 5e-7,  # At least 2M weighted tokens per full 20-Pro week.
+}
 PLAN = f"""# Our Antigravity family plan
 
 Google AI Ultra counts as {PROS} Pros a week. This file says who gets how many.
@@ -112,34 +118,50 @@ OFFLINE = (OSError, ValueError, http.client.HTTPException)
 
 
 def load(path):
-    return json.loads(path.read_text()) if path.exists() else {}
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
 def save(path, data):
-    draft = path.with_suffix(".new")
-    draft.unlink(missing_ok=True)
-    draft.touch(mode=0o600)
-    with draft.open("w") as file:
-        file.write(json.dumps(data))
-        file.flush()
-        os.fsync(file.fileno())  # A power cut must not leave an empty file.
-    draft.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".new")
+    draft = Path(temp)
+    try:
+        os.chmod(draft, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file)
+            file.flush()
+            os.fsync(file.fileno())  # A power cut must not leave an empty file.
+        draft.replace(path)
+    except Exception:
+        draft.unlink(missing_ok=True)
+        raise
 
 
 def hermes_setting(name):
     """A setting of the owner's own Hermes bot."""
     env = HERMES / ".env"
-    for line in env.read_text().splitlines() if env.exists() else []:
-        key, _, value = line.partition("=")
-        if key.replace("export ", "", 1).strip() == name:
-            return re.sub(r"\s#.*", "", value).strip().strip("\"'").replace(" ", "")
+    for line in env.read_text(encoding="utf-8").splitlines() if env.exists() else []:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, found, value = line.partition("=")
+        key = re.sub(r"^export\s+", "", key.strip())
+        if found and key == name:
+            value = value.strip()
+            if value[:1] in ("\"", "'") and value[:1] in value[1:]:
+                value = value[1:value.index(value[0], 1)]
+            else:
+                value = value.split("#", 1)[0].strip()
+            return value.replace(" ", "")
     return ""
 
 
 def find_command(name, *places):
     # Scheduled jobs can run with a short PATH.
-    places = [Path.home() / ".local/bin" / name, *places]
-    found = shutil.which(name) or next((str(p) for p in places if p.exists()), None)
+    roots = [Path.home() / ".local/bin" / name, *places]
+    candidates = [p.with_name(p.name + s) for p in roots
+                  for s in ((("",) if p.suffix else (".exe", ".cmd", ".bat")) if os.name == "nt" else ("",))]
+    found = shutil.which(name) or next((str(p) for p in candidates if p.exists()), None)
     if not found:
         raise RuntimeError(f"Could not find the {name} command")
     return found
@@ -149,19 +171,34 @@ def read_quota():
     """Each weekly quota with the part that is left (0 to 1) and its reset time.
 
     A family group shares one quota, so this is the total for everyone.
+    Only weekly buckets (gemini-weekly, 3p-weekly) are read; 5-hour limits are strictly ignored.
     """
     agy = find_command("agy", Path.home() / ".gemini/bin/agy")
     # Without --log-file, every run would leave a log file behind.
     result = subprocess.run([agy, "--log-file", os.devnull, "usage", "--json"], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise RuntimeError("agy could not read the quota")
-    return [
-        (QUOTAS[bucket["id"]], bucket.get("remaining_fraction"), bucket["reset_time"])
-        for group in json.loads(result.stdout)["command"]["data"]["groups"]
-        for bucket in group["buckets"]
-        if bucket["id"] in QUOTAS and not bucket.get("disabled")
-    ]
+    found, seen = [], set()
+    for group in json.loads(result.stdout)["command"]["data"]["groups"]:
+        for bucket in group.get("buckets", []):
+            bucket_id = bucket.get("id")
+            window = str(bucket.get("window") or "weekly").lower()
+            reset = bucket.get("reset_time")
+            if bucket_id not in QUOTAS or bucket.get("disabled") or window != "weekly" or not isinstance(reset, str):
+                continue
+            name = QUOTAS[bucket_id]
+            if name in seen:
+                continue
+            left = bucket.get("remaining_fraction")
+            if left is not None:
+                if isinstance(left, bool) or not isinstance(left, (int, float)) or not math.isfinite(left):
+                    continue
+                left = max(0.0, min(1.0, float(left)))
+            seconds(reset)  # Validate timestamp format before accepting the bucket.
+            seen.add(name)
+            found.append((name, left, reset))
+    return found
 
 
 def plan_news(readings, told):
@@ -206,18 +243,21 @@ def try_quota():
 
 
 def steady(readings, recent):
-    """The highest of the last 5 readings of each quota, with its time.
+    """The highest of the last 5 readings of each weekly quota, with its time.
 
     Google's number often drops by 1% for a few minutes and comes back.
+    Readings from different weekly reset windows are never mixed.
     """
     highest = []
     for name, left, reset in readings:
-        last = recent.get(name, [])
+        reset_at = seconds(reset)
+        same_week = [reading for reading in recent.get(name, [])
+                     if reading[2] == reset or abs(seconds(reading[2]) - reset_at) < 3600]
         if left is None:  # Google can leave out the number when nothing is left.
-            if not last or last[-1][1] > 0.05:
+            if not same_week or same_week[-1][1] > 0.05:
                 continue
-            left = 0
-        last = recent[name] = [*last, [time.time(), left, reset]][-5:]
+            left = 0.0
+        last = recent[name] = [*same_week, [time.time(), left, reset]][-5:]
         at, left, reset = max(last, key=lambda reading: reading[1])
         highest.append((name, left, reset, at))
     return highest
@@ -225,9 +265,10 @@ def steady(readings, recent):
 
 def check():
     """Reads the quota once and sends everything that is new."""
+    raw_readings = try_quota()
     bot, use = load(BOT), load(USE)
     unsent = use.setdefault("unsent", [])
-    readings = steady(try_quota(), use.setdefault("recent", {}))
+    readings = steady(raw_readings, use.setdefault("recent", {}))
     use["misses"] = 0 if readings else use.get("misses", 0) + 1
     if use["misses"] == MISSES:
         unsent.append([bot["owner"], "I have not been able to read the quota for an hour. "
@@ -237,6 +278,7 @@ def check():
         unsent += [[chat, "\n".join([TITLE, *lines])] for chat in (bot["owner"], *map(int, bot["groups"]))]
     deliver(bot, use)  # First, so a problem with the shares can't stop it.
     collect(bot, use)
+    bot = load(BOT)
     unsent += week_news(use, bot)  # Before the split starts a new week.
     split(readings, use)
     unsent += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
@@ -247,9 +289,11 @@ def check():
     offer_release(use, bot)
     save(USE, use)
     # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
-    usage_file(bot).write_text(
-        f"Written by the family bot at {time.strftime('%a %-d %b, %-I:%M %p')}. Don't edit.\n\n{overview(bot, links=False)}\n")
-    usage_file(bot).chmod(0o600)
+    out = usage_file(bot)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        f"Written by the family bot at {day_time()}. Don't edit.\n\n{overview(bot, links=False)}\n", encoding="utf-8")
+    out.chmod(0o600)
 
 
 def usage_file(bot):
@@ -283,6 +327,18 @@ def send(bot, chat, text):
 # -------------------------------------------------------------------- Shares
 
 
+THIRD_PARTY_MODELS = re.compile(r"(?:^|-)(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[134])(?:-|$)", re.I)
+GEMINI_MODELS = re.compile(
+    r"(?:^|-)(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|auto|pro|flash|flash-lite)(?:-|$)", re.I)
+
+
+def add_tokens(person, quota, model, counts):
+    week = person.setdefault("tokens", {}).setdefault(quota, {})
+    if model not in week and len(week) >= MODELS:
+        model = "other"
+    week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), counts)]
+
+
 def collect(bot, use):
     """Adds the use that the counters have reported since the last run.
 
@@ -297,9 +353,10 @@ def collect(bot, use):
             messages = [json.loads(line) for line in response]
     except OFFLINE:
         return  # The next run gets them.
-    if time.time() - use.get("heard", time.time()) > DAY / 2:
-        use["deaf"] = time.time() - DAY / 2  # The relay has forgotten what came before this.
-    use["heard"] = time.time()
+    now = time.time()
+    if now - use.get("heard", now) > DAY / 2:
+        use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
+    use["heard"] = now
     for message in sorted((m for m in messages if m.get("event") == "message"), key=lambda m: m["time"]):
         if message["id"] in last["ids"] or message["topic"] not in bot["people"]:
             continue
@@ -307,26 +364,44 @@ def collect(bot, use):
             last = {"time": message["time"], "ids": []}
         last["ids"].append(message["id"])
         person = record(use, message["topic"])
-        person["counter"] = True
         try:
             report = json.loads(message["message"])
+            if not isinstance(report, dict) or not isinstance(report.get("use"), list):
+                raise ValueError("not a counter report")
+            rows = []
+            for entry in report["use"]:
+                minutes_ago, raw_model, *numbers = entry
+                if not isinstance(raw_model, str) or len(numbers) < 4:
+                    raise ValueError("invalid usage row")
+                if isinstance(minutes_ago, bool):
+                    raise TypeError("invalid minutes_ago")
+                ago = float(minutes_ago)
+                if not math.isfinite(ago):
+                    raise ValueError("invalid minutes_ago")
+                parsed = []
+                for number in numbers[:4]:
+                    if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number):
+                        raise ValueError("invalid token count")
+                    parsed.append(min(10 ** 9, max(0, int(number))))
+                model = model_name(raw_model)
+                known = str(numbers[4])[:8] if len(numbers) > 4 and numbers[4] is not None else None
+                rows.append((ago, model, *parsed, known))
+            person["counter"] = True
             note_computer(person, report, message["time"])
-            for minutes_ago, model, *numbers in report["use"]:
-                model = model_name(model)
-                count, new, cached, output = (min(10 ** 9, max(0, int(number))) for number in numbers[:4])
-                known = str(numbers[4])[:8] if len(numbers) > 4 else None
-                if known and any(known in request[4:] for request in person["requests"]):
+            for ago, model, count, new, cached, output, known in rows:
+                if not (count or new or cached or output):
+                    continue
+                if known and any(len(request) > 4 and request[4] == known for request in person["requests"]):
                     continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
-                quota = "Gemini" if "gemini" in model else "Claude and GPT"
-                when = message["time"] - 60 * max(0, int(minutes_ago))
-                person["requests"].append([when, quota, model, size, known])
-                if when < use.get("quotas", {}).get(quota, {}).get("since", 0) - 60:
-                    continue  # From the week before.
-                week = person.setdefault("tokens", {}).setdefault(quota, {})
-                if model not in week and len(week) >= MODELS:
-                    model = "other"
-                week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), (count, new, cached, output))]
+                quota = quota_of(model)
+                when = message["time"] - 60.0 * max(0.0, ago)
+                counts = [count, new, cached, output]
+                person["requests"].append([when, quota, model, size, known, counts])
+                saved = use.get("quotas", {}).get(quota)
+                ended = saved and seconds(saved["reset"]) <= now and when >= seconds(saved["reset"])
+                if not saved or (when >= saved["since"] - 60 and not ended):
+                    add_tokens(person, quota, model, counts)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass  # Not from a counter.
     use["last"] = last
@@ -340,9 +415,21 @@ def plain(name):
 def model_name(text):
     """A model like "gemini-4-pro-high". The agent reads this too, and someone could send whole sentences in its place."""
     name = re.sub(r"[^a-z0-9.]+", "-", str(text).lower()).strip("-")
-    if re.fullmatch(r"(gemini|claude|gpt)(-[a-z0-9.]{1,12}){0,5}", name):
+    if re.fullmatch(
+        r"(auto|pro|flash(-lite)?|(gemini|claude|gpt|orchestrator|neon|carbon|hydrogen|helium|argon|genie|sonnet|opus|haiku|o[134])"
+        r"(-[a-z0-9.]{1,14}){0,5})", name
+    ):
         return name
-    return "other-gemini" if "gemini" in name else "other"
+    if THIRD_PARTY_MODELS.search(name):
+        return "other"
+    return "other-gemini" if GEMINI_MODELS.search(name) else "other"
+
+
+def quota_of(model):
+    """Which weekly quota a model uses. Third-party models take precedence (e.g. Orchestrator with Claude)."""
+    if THIRD_PARTY_MODELS.search(model):
+        return "Claude and GPT"
+    return "Gemini" if GEMINI_MODELS.search(model) else "Claude and GPT"
 
 
 def note_computer(person, report, when):
@@ -377,14 +464,14 @@ def record(use, code):
 
 
 def split(readings, use):
-    """Splits what was used of the real quota between the people.
+    """Splits what was used of the real weekly quota between the people.
 
     Every check splits the last day anew, because a counter can report hours late. After a day, a drop is final.
     """
     now, people = time.time(), use.setdefault("people", {})
     for person in people.values():
         # Each request gets a number here if an older counter or bot didn't give it one.
-        person["requests"] = [[*request[:4], (request[4:] or [None])[0] or secrets.token_hex(4)]
+        person["requests"] = [[*request[:4], (request[4:] or [None])[0] or secrets.token_hex(4), *request[5:6]]
                               for request in person["requests"] if request[0] > now - 2 * DAY]
     quotas = use.setdefault("quotas", {})
     for name, left, reset, at in readings:
@@ -393,27 +480,36 @@ def split(readings, use):
         new_week = quota and now < seconds(reset) and (
             seconds(quota["reset"]) <= now or seconds(reset) > seconds(quota["reset"]) + DAY and left > quota["low"])
         if not quota or new_week or left > quota["low"] + 0.2:
-            # Shares start from what is left now, which is everything in a new week.
-            start = 1 if new_week else left
+            # New weeks start from 100%; mid-week starts track from the first reading without shrinking Pros.
+            start = 1.0 if new_week else left
             since = min(seconds(quota["reset"]), at) if new_week else at  # Earlier requests don't count.
-            quota = quotas[name] = {"start": start, "low": start, "at": since, "since": since, "unknown": 0, "drops": [],
+            quota = quotas[name] = {"start": start, "low": start, "at": since, "since": since, "unknown": 0.0, "drops": [],
                                     "back": bool(quota) and quota["left"] <= 0}
             for person in people.values():
                 person["used"].pop(name, None)
                 person["told"].pop(name, None)
                 person.get("tokens", {}).pop(name, None)
+                for request in person["requests"]:
+                    if request[1] == name and request[0] >= since - 60 and len(request) > 5:
+                        add_tokens(person, name, request[2], request[5])
         if left < quota["low"]:
             quota["drops"].append([*sorted([quota["at"], at]), quota["low"] - left])
+            quota["low"] = left
         elif quota["low"] == quota["start"]:
-            quota["start"] = left  # The first reading was in a short drop.
+            quota["start"] = quota["low"] = left  # The first reading was in a short drop.
+            if left > 0.02:
+                quota.pop("told", None)
         else:
             # Google takes a little too much at first and gives some back later, so the newest use was less than it looked.
             back = left - quota["low"]
             for drop in reversed(quota["drops"]):
-                drop[2], back = max(0, drop[2] - back), max(0, back - drop[2])
-            quota["drops"] = [drop for drop in quota["drops"] if drop[2]]
-        quota["low"] = left
+                drop[2], back = max(0.0, drop[2] - back), max(0.0, back - drop[2])
+            quota["drops"] = [drop for drop in quota["drops"] if drop[2] > 1e-12]
+            quota["low"] = left - back  # Never double-charge drops already finalized before this rebate.
+            if left > 0.02:
+                quota.pop("told", None)
         quota.update(left=left, reset=reset, at=at)
+    active_ids = {request[4] for person in people.values() for request in person["requests"]}
     for name, quota in quotas.items():
         final = quota.setdefault("final", {
             "used": {code: person["used"].get(name, 0) for code, person in people.items()}, "unknown": quota["unknown"],
@@ -421,59 +517,106 @@ def split(readings, use):
         quota["drops"].sort(key=lambda drop: drop[1])
         while quota["drops"] and quota["drops"][0][1] <= now - DAY:
             charge(final, quota["drops"].pop(0), name, quota["since"], use)
+        if "taken" in final:
+            final["taken"] = {k: v for k, v in final["taken"].items() if k in active_ids}
         sums = copy.deepcopy(final)
         for drop in quota["drops"]:
             if drop[1] <= now - SETTLE:
                 charge(sums, drop, name, quota["since"], use)
         quota["unknown"], use["costs"][name] = sums["unknown"], sums["costs"]
         for code, person in people.items():
-            person["used"][name] = sums["used"].get(code, 0)
+            person["used"][name] = sums["used"].get(code, 0.0)
+
+
+def learned_costs(costs, quota=None):
+    """Models with enough single-user weekly usage to trust their token cost, excluding stale/poisoned rates."""
+    limit = MAX_TOKEN_COST.get(quota) if quota else None
+    return {
+        name: cost for name, cost in costs.items()
+        if cost[0] >= LEARNED and cost[1] and (limit is None or cost[0] / cost[1] <= limit * guess(name) * (1 + 1e-9))
+    }
 
 
 def charge(sums, drop, name, since, use):
     """Adds one drop to the people who worked at that time, by what their requests cost.
 
     A drop waits until every counter has reported. If none reports any use, it becomes Unknown after 2 hours.
+    If reported tokens cannot plausibly explain the size of a drop (for example, someone without a counter or a
+    Remote Agent worked at the same time), counted users only pay up to their expected share and the excess
+    waits for late counters or becomes Unknown after 2 hours.
     """
     begin, end, part = drop
     first = begin - LAG
     if part <= ROUNDING:
-        first = min(first, sums["until"] + 1)  # It can also hold the small use since the drop before it.
-    first = max(first, since - 60)  # The counters round up to whole minutes.
-    rows = [(number, code, model, size, when > sums["until"]) for code, person in use["people"].items()
-            for when, quota, model, size, number in person["requests"] if quota == name and first <= when <= end]
+        # Small drops can carry accumulated rounding from earlier small work, without sweeping in hours-old chats.
+        first = min(first, max(sums["until"], begin - UNKNOWN))
+    first = max(first, since - 60)  # Tolerance for counter clock/bucket rounding.
+    rows = []
+    for code, person in use["people"].items():
+        for request in person["requests"]:
+            when, quota, model, size, number = request[:5]
+            if quota == name and first <= when <= end:
+                rows.append((number, code, model, size, when > sums["until"]))
     forgotten = begin < use.get("deaf", 0) < end
     if not rows or forgotten:
         if forgotten or end <= time.time() - UNKNOWN:
             sums["unknown"] += part
             sums["until"] = max(sums["until"], end)  # The use of that time must not count for a later drop.
         return
-    costs = [token_cost(sums["costs"], model) * size for _, _, model, size, _ in rows]
+    known = learned_costs(sums["costs"], name)
+    costs = [token_cost(sums["costs"], model, name) * size for _, _, model, size, _ in rows]
     # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
-    taken = [sums.get("taken", {}).get(number, 0) for number, *_ in rows]
-    scale = (sum(taken) + part) / sum(costs)
-    left = [max(0, cost * scale - before) for cost, before in zip(costs, taken)]
-    sums["taken"] = {}
-    for (number, code, *_), open_cost, before in zip(rows, left, taken):
-        share = part * open_cost / sum(left)
-        sums["used"][code] = sums["used"].get(code, 0) + share
-        sums["taken"][number] = before + share
-    if len({(code, model) for _, code, model, *_ in rows}) == 1:
+    taken = [sums.get("taken", {}).get(number, 0.0) for number, *_ in rows]
+    total_taken = sum(taken)
+    ceilings = [MAX_TOKEN_COST.get(name, 5e-7) * guess(model) * size for _, _, model, size, _ in rows]
+    max_cost = [min(ceil, ANOMALY * cost) if model in known else ceil
+                for (_, _, model, *_), cost, ceil in zip(rows, costs, ceilings)]
+
+    anomalous = total_taken + part > sum(max_cost) + 1e-12
+    if anomalous:
+        caps = [max(0.0, (min(cost, ceil) if model in known else ceil) - before)
+                for (_, _, model, *_), cost, ceil, before in zip(rows, costs, ceilings, taken)]
+        charged = min(part, sum(caps))
+        excess = part - charged
+        left = caps
+    else:
+        charged = part
+        excess = 0.0
+        scale = (total_taken + part) / sum(costs)
+        left = [max(0.0, cost * scale - before) for cost, before in zip(costs, taken)]
+
+    left_total = sum(left)
+    active = []
+    sums.setdefault("taken", {})
+    if charged > 0 and left_total > 0:
+        for row, open_cost, before in zip(rows, left, taken):
+            if open_cost <= 0:
+                continue
+            number, code = row[0], row[1]
+            share = charged * open_cost / left_total
+            sums["used"][code] = sums["used"].get(code, 0.0) + share
+            sums["taken"][number] = before + share
+            active.append(row)
+    if excess > 0 and end <= time.time() - UNKNOWN:
+        sums["unknown"] += excess
+
+    if not anomalous and len({(code, model) for _, code, model, *_ in active}) == 1:
         # One person worked with only one model, so this is what it really costs.
-        model = rows[0][2]
-        used, size = sums["costs"].get(model, [0, 0])
-        if used >= LEARNED:  # If it is much more than expected, someone without a counter worked too.
-            part = min(part, 4 * (sum(cost for (*_, new), cost in zip(rows, costs) if new) or sum(costs)))
+        model = active[0][2]
+        used, size = sums["costs"].get(model, [0.0, 0.0])
+        limit = MAX_TOKEN_COST.get(name)
+        if size and limit and used / size > limit * guess(model) * (1 + 1e-9):
+            used, size = 0.0, 0.0  # Replace any poisoned pre-update learned cost.
         if used > 0.2:
             used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
         # A drop can come in parts. The tokens of a request count once.
-        sums["costs"][model] = [used + part, size + sum(size for *_, size, new in rows if new)]
+        sums["costs"][model] = [used + charged, size + sum(size for *_, size, new in active if new)]
     sums["until"] = max(sums["until"], end)
 
 
-def token_cost(costs, model):
+def token_cost(costs, model, quota=None):
     """The learned cost of a token, or a guess on the same scale. Only the cost next to other models matters."""
-    known = {name: cost for name, cost in costs.items() if cost[0] >= LEARNED and cost[1]}
+    known = learned_costs(costs, quota)
     if model in known:
         return known[model][0] / known[model][1]
     scale = sum(used for used, _ in known.values()) / sum(guess(name) * size for name, (_, size) in known.items()) if known else 1
@@ -523,8 +666,15 @@ def watch_counters(use, bot):
         pass  # The next run tries again.
 
 
-def day_time(when):
-    return time.strftime("%a %-d %b, %-I:%M %p", time.localtime(when))
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def day_time(when=None):
+    local = time.localtime(time.time() if when is None else when)
+    hour = local.tm_hour % 12 or 12
+    half = "AM" if local.tm_hour < 12 else "PM"
+    return f"{DAYS[local.tm_wday]} {local.tm_mday} {MONTHS[local.tm_mon - 1]}, {hour}:{local.tm_min:02d} {half}"
 
 
 def week_news(use, bot):
@@ -572,12 +722,13 @@ def pause_people(use, people, pausing):
 
 
 def shares(use, code, person):
-    """How much of their own share of each quota a person has used, in Pros and in percent."""
+    """How much of their own share of each weekly quota a person has used, in real Pros and in percent."""
     used = use.get("people", {}).get(code, {}).get("used", {})
     for name, quota in use.get("quotas", {}).items():
-        share = quota["start"] * person["pros"] / PROS
-        percent = int(used.get(name, 0) / share * 100 + 1e-6) if share else 0
-        yield name, quota, round(percent * person["pros"] / 100, 1), percent
+        share = person["pros"] / PROS
+        part = used.get(name, 0.0)
+        percent = int(part / share * 100 + 1e-6) if share else 0
+        yield name, quota, round(part * PROS, 1), percent
 
 
 def share_lines(use, code, person):
@@ -589,15 +740,14 @@ def share_lines(use, code, person):
         elif percent >= 100:
             lines.append(f"{name}: all {pros(person['pros'])} used ({percent}%), nothing left for you until {until}")
         else:
+            left = max(0.0, round(person["pros"] - used, 1))
             lines.append(f"{name}: {used:g} of {pros(person['pros'])} used ({percent}%), "
-                         f"{pros(round(person['pros'] - used, 1))} left ({100 - percent}%), resets {until}")
+                         f"{pros(left)} left ({max(0, 100 - percent)}%), resets {until}")
     return lines
 
 
 def share_text(use, code, person):
     lines = share_lines(use, code, person) or ["The first reading comes in a few minutes."]
-    if any(quota["start"] < 0.995 for quota in use.get("quotas", {}).values()):
-        lines.append("Until the first reset a Pro is smaller, because part of the week was already used when I started.")
     return "\n".join([f"{person['name']}, your share of the family plan:", *lines])
 
 
@@ -649,7 +799,7 @@ def by_hand(use, bot):
 
 def ask_release(use, bot):
     """Asks the owner once for each new version of the counter on this computer. Nothing goes out before the answer."""
-    new = digest(COUNTER.read_text())
+    new = digest(COUNTER.read_text(encoding="utf-8"))
     if new in (use.get("asked"), digest(load(RELEASE)["program"])):
         return
     names = [bot["people"][code]["name"] for code in by_hand(use, bot)]
@@ -667,7 +817,7 @@ def ask_release(use, bot):
 
 def release(bot, asked):
     """After the owner's yes: signs exactly the version that they were asked about, so that the counters take it."""
-    program, before = COUNTER.read_text(), load(RELEASE)
+    program, before = COUNTER.read_text(encoding="utf-8"), load(RELEASE)
     if digest(program)[:16] != asked or program == before["program"]:
         return "That version is out already, or there is a newer one."
     version = int(time.time())
@@ -703,7 +853,8 @@ def offer_release(use, bot):
 
 
 def openssl(*command, text=""):
-    result = subprocess.run(["openssl", *command], input=text.encode(), capture_output=True)
+    program = find_command("openssl", Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl")
+    result = subprocess.run([program, *command], input=text.encode(), capture_output=True)
     if result.returncode:
         raise RuntimeError("openssl did not work")
     return result.stdout
@@ -721,7 +872,7 @@ def plan_line(line):
 def read_plan(bot):
     """The Pros of each person, from the file that the owner or the family agent writes."""
     plan = {}
-    for line in Path(bot["plan"]).read_text().splitlines():
+    for line in Path(bot["plan"]).read_text(encoding="utf-8").splitlines():
         if re.match(r"\s*[-*]\s", line):
             name, number = plan_line(line)
             if not number:
@@ -737,10 +888,10 @@ def read_plan(bot):
 def write_plan(bot, name, number):
     """Changes one line of the plan file. Without Pros, the line goes away."""
     file = Path(bot["plan"])
-    lines = file.read_text().splitlines()
+    lines = file.read_text(encoding="utf-8").splitlines()
     at = next((i for i, line in enumerate(lines) if (plan_line(line)[0] or "").lower() == name.lower()), len(lines))
     lines[at:at + 1] = [f"- {name}: {number}"] if number else []
-    file.write_text("\n".join(lines) + "\n")
+    file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def follow_plan(bot):
@@ -769,7 +920,15 @@ def change_plan(bot, changes):
         plan = read_plan(bot)
     except (OSError, ValueError) as error:
         return f"Please fix the plan file first, {bot['plan']}:\n{error}"
-    changes = {next((known for known in plan if known.lower() == name.lower()), name): number for name, number in changes.items()}
+    folded = {}
+    for name, number in changes.items():
+        match = next((known for known in plan if known.lower() == name.lower()),
+                     next((prev for prev in folded if prev.lower() == name.lower()), name))
+        if match in folded and match not in plan and match != name:
+            del folded[match]
+            match = name
+        folded[match] = number
+    changes = folded
     for name, number in changes.items():
         if name not in plan and not number:
             return f"{name or 'That person'} is not on the list. Write the name as you added it, like /remove Sam"
@@ -819,9 +978,11 @@ def post_join_button(bot, new):
 
 
 def start_plan(bot):
-    if not Path(bot["plan"]).exists():
+    file = Path(bot["plan"])
+    if not file.exists():
+        file.parent.mkdir(parents=True, exist_ok=True)
         people = "".join(f"- {person['name']}: {person['pros']}\n" for person in bot["people"].values())
-        Path(bot["plan"]).write_text(PLAN + people)
+        file.write_text(PLAN + people, encoding="utf-8")
 
 
 def watch_plan():
@@ -1015,11 +1176,11 @@ def press(query):
     bot, sender, data = load(BOT), query["from"], query.get("data", "")
     try:
         telegram(bot["token"], "answerCallbackQuery", callback_query_id=query["id"])
-    except urllib.error.HTTPError:
+    except OFFLINE:
         pass  # The tap is old, because the bot was off. It still counts.
     if not data.startswith("release "):
         choose_name(bot, sender, data)
-    elif sender["id"] == bot["owner"]:
+    elif sender["id"] == bot["owner"] and len(data.split()) > 1:
         say(bot, bot["owner"], release(bot, data.split()[1]))
 
 
@@ -1113,7 +1274,8 @@ def owner_command(bot, text):
     changes, known = {}, {person["name"].lower(): person["pros"] for person in bot["people"].values()}
     parts = re.split(r"(?:^|\s)/(add|remove)(?:@\w+)?(?=\s|$)", text, flags=re.I)[1:]
     for word, rest in zip(parts[::2], parts[1::2]):
-        for item in re.split(r"[,;\n\uff0c\u3001]+", rest.strip(" ,;\n\uff0c\u3001")):
+        cleaned = rest.strip(" ,;\n\uff0c\u3001")
+        for item in re.split(r"[,;\n\uff0c\u3001]+", cleaned) if cleaned else [""]:
             name, number = re.fullmatch(r"(.*?)(?: (\d+) ?(?:pros?)?)?", " ".join(item.split()), re.I).groups()
             changes[name] = 0 if word.lower() == "remove" else int(number or known.get(name.lower(), 1))
             if word.lower() == "add" and not changes[name]:
@@ -1140,7 +1302,7 @@ def plan_text(use):
 
 
 def who_used_what(use, people):
-    """Each quota, and what everyone has used of it."""
+    """Each weekly quota, and what everyone has used of it in real Pros."""
     parts = []
     for name, quota in use.get("quotas", {}).items():
         lines = [quota_line(name, quota["left"], quota["reset"])]
@@ -1148,12 +1310,14 @@ def who_used_what(use, people):
             used, percent = next((used, percent) for other, _, used, percent in shares(use, code, person) if other == name)
             lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%)"
                          + ("" if computers_of(use, code) else ", no counter yet"))
-        used = {code: person["used"].get(name, 0) for code, person in use["people"].items()}
+        used = {code: person["used"].get(name, 0.0) for code, person in use["people"].items()}
+        waiting_part = max(0.0, quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))
         for what, part in (("Taken out of the plan", sum(part for code, part in used.items() if code not in people)),
                            ("Unknown, used without a counter", quota["unknown"]),
-                           ("New, waits for the counters", quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))):
+                           ("New, waits for the counters", waiting_part),
+                           ("Used before I started counting", 1.0 - quota["start"])):
             if part >= 0.005:
-                lines.append(f"- {what}: {pros(round(part * PROS / quota['start'], 1))}")
+                lines.append(f"- {what}: {pros(round(part * PROS, 1))}")
         parts.append("\n".join(lines))
     return parts or ["The first reading comes in a few minutes."]
 
@@ -1182,9 +1346,12 @@ def overview(bot, links=True):
 
 def own_counter(bot, code):
     """The counter with this person's own code in it. The owner tries a new version first."""
-    config = json.dumps({"url": f"{RELAY}/{code}", "updates": f"{RELAY}/{bot['updates']}", "version": int(time.time()),
+    released = load(RELEASE)
+    is_owner = bot["people"][code]["chat"] == bot["owner"]
+    version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
+    config = json.dumps({"url": f"{RELAY}/{code}", "updates": f"{RELAY}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
-    program = COUNTER.read_text() if bot["people"][code]["chat"] == bot["owner"] else load(RELEASE)["program"]
+    program = COUNTER.read_text(encoding="utf-8") if is_owner else released["program"]
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
 
 
@@ -1212,11 +1379,13 @@ def send_counter(bot, chat, code):
 MAC_LINE = ("f=\"$(find ~/Downloads -maxdepth 2 -name 'family-counter*.js' -print0 | xargs -0 ls -t | head -1)\"; "
             "[ -z \"$f\" ] && echo 'Save family-counter.js in Downloads first.' || ELECTRON_RUN_AS_NODE=1 "
             "\"$(find /Applications -maxdepth 4 -path '*/Antigravity*.app/Contents/MacOS/*' | head -1)\" \"$f\"")
-WINDOWS_LINE = ("$d = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path; "  # It can be on another drive.
+WINDOWS_LINE = ("$d = try { (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch {}; "
+                "if (!$d) { $d = \"$HOME\\Downloads\" }; "  # Works when Downloads is on another drive, and over SSH.
                 "$f = (gci $d -Depth 1 -fi family-counter*.js -ea 0 | sort LastWriteTime | select -l 1).FullName; "
                 "$a = (gci \"$env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe\", "
                 "\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | select -f 1).FullName; "
-                "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$a) { 'Install Antigravity first.' } "
+                "if (!$a) { $a = (gcm node -ea 0).Source }; "
+                "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$a) { 'Install Antigravity or Node.js first.' } "
                 "else { $env:ELECTRON_RUN_AS_NODE=1; & $a $f | Out-Host; ri env:ELECTRON_RUN_AS_NODE }")
 
 
@@ -1246,13 +1415,15 @@ def keep_asking():
             except Exception as error:
                 last_problem = log(error, last_problem)
             continue
-        chat, name = message["chat"], message.get("from", {}).get("first_name") or "Someone"
+        chat = message["chat"]
+        name = re.sub(r"[\r\n\[\]]+", " ", message.get("from", {}).get("first_name") or "").strip()[:40] or "Someone"
         try:
             bot = load(BOT)
             if asked:
                 telegram(bot["token"], "sendChatAction", chat_id=chat["id"], action="typing")
             # The owner sees their own chat and the groups in Hermes, but not the private chats of others.
-            title = f"Telegram: {chat.get('title') or name}"
+            group_title = re.sub(r"[\r\n\[\]]+", " ", chat.get("title") or "").strip()[:40]
+            title = f"Telegram: {group_title or name}"
             hidden = chat["type"] == "private" and chat["id"] != bot["owner"]
             prompt = f"Telegram message from {name}:\n{text}\n\n[Numbers right now: {numbers}\n{pause_text(bot)}]"
             sender, people = message.get("from", {}).get("id"), bot["people"].values()
@@ -1288,7 +1459,12 @@ def keep_asking():
 
 def follow_agent(reply, text):
     """Changes the plan as the agent wrote it down for the owner, and puts the real result in its place."""
-    wishes = {name: int(number) for name, number in re.findall(SET_LINE, reply)}
+    wishes = {}
+    for name, number in re.findall(SET_LINE, reply):
+        prior = next((prev for prev in wishes if prev.lower() == name.lower()), None)
+        if prior:
+            del wishes[prior]
+        wishes[name] = int(number)
     reply = re.sub(SET_LINE, "", reply).strip()
     if not wishes:
         return reply
@@ -1359,12 +1535,17 @@ def agent_reply(chat, title, hidden, prompt, tools=False):
 
 
 def run_agent(command, folder, text):
+    extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          start_new_session=True) as agent:
+                          encoding="utf-8", **extra) as agent:
         try:
             out, notes = agent.communicate(text, timeout=AGENT_SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(agent.pid, signal.SIGKILL)  # With its helpers, which would keep a local model busy.
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(agent.pid)], capture_output=True)
+            else:
+                os.killpg(agent.pid, signal.SIGKILL)  # With its helpers, which would keep a local model busy.
+            agent.communicate()
             raise
     return agent.returncode, out, notes
 
@@ -1401,7 +1582,7 @@ def setup(plan=""):
     FOLDER.mkdir(exist_ok=True)
     newest = here.parent / "counter" / COUNTER.name
     if not RELEASE.exists():  # Everyone keeps the counter from before until the owner says yes to a new one.
-        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text()})
+        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text(encoding="utf-8")})
     if here != SCRIPT.resolve():
         shutil.copyfile(here, SCRIPT)
         shutil.copyfile(newest, COUNTER)
