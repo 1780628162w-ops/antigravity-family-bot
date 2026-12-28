@@ -64,13 +64,13 @@ On a Mac, the bot runs in the background and starts when you log in, so log in a
 
 Add the bot to your family's group yourself. It ignores groups that someone else adds it to, until you write to it there.
 
-In the group, `/usage` shows the whole plan, and your own share if you have one. To talk to the bot, reply to one of its messages or mention its name.
+In the group, `/usage` shows the whole plan, and your own share if you have one. To talk to the bot, mention `@<bot_username>` directly (plain replies to the bot's messages without `@<bot_username>` do not trigger a reply).
 
-**To let it answer without that, make it an admin of the group.** You can turn all of its admin rights off. Telegram shows an admin every message, so the bot first tells the group that it can see them and that they are kept on your computer. It then answers when it can help, and stays quiet when people talk to each other.
+**To let the bot see recent group messages as context when mentioned, make it an admin of the group** (you can turn all of its admin rights off). It never replies unprompted to normal chat or forwarded messages; it only keeps up to 20 recent messages (within 2 hours) in memory as read-only context for the next `@<bot_username>` mention.
 
 ## Give everyone their Pros
 
-Write to the bot in Telegram what you want, in private or in the group: "give Sam 3 and Kim 1". `family-agent` works out what you mean, and the bot changes the plan and tells you the result. It does this only for you, only with the names and numbers in your message, and never gives out more than 20 Pros. It doesn't read forwarded messages.
+Write to the bot in Telegram what you want, in private or by mentioning `@<bot_username>` in the group: "give Sam 3 and Kim 1". `family-agent` works out what you mean, and the bot changes the plan and tells you the result. It does this only for you, only with the names and numbers in your own message (never from background context or forwarded messages), and never gives out more than 20 Pros.
 
 These work too, in private or in the group:
 
