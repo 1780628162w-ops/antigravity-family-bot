@@ -259,15 +259,17 @@ const afterLine = (buf, n) => { let at = 0; while (n-- > 0) at = buf.indexOf(0x0
 const jsonls = (dir) => list(dir).filter((f) => f.isFile() && f.name.endsWith('.jsonl'));
 const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
 
+const realPath = (p) => { try { return p ? fs.realpathSync(p) : ''; } catch { return p || ''; } };
+
 function fullTranscript(chat) {
   if (chat) {
     const dir = path.dirname(chat);
     const full = path.join(dir, 'transcript_full.jsonl');
-    if (changed(full)) return full;
+    if (changed(full)) return realPath(full);
     const chunks = path.join(dir, 'chunks', 'transcript_full');
-    if (!changed(chat) && jsonls(chunks).length) return chunks;
+    if (!changed(chat) && jsonls(chunks).length) return realPath(chunks);
   }
-  return chat || '';
+  return realPath(chat);
 }
 
 function readFileSlice(fullPath, start, len) {
@@ -338,7 +340,7 @@ function count(event, model, opts = {}) {
     }
     const installSince = Number(read(file('since'))) || 0;
     const maxTime = Number(opts.maxTime) || 0;
-    const switched = Boolean(known.file && chat && known.file !== chat);
+    const switched = Boolean(known.file && chat && realPath(known.file) !== chat);
     // known.step is a monotonic high-water mark (assumes step indices arrive in order; earlier out-of-order steps are skipped).
     const see = (steps) => { for (const s of steps) if (s > known.step) known.step = s; };
     const stepTimes = new Map(known.stepTs);
@@ -382,8 +384,8 @@ function count(event, model, opts = {}) {
 
     const gen = db ? readGenRows(db, known.genIdx) : null;
     const genRows = gen ? gen.rows : [];
-    // Only a gen row without its own time and an unknown step needs the older part of the transcript.
-    if (tail.startByte > 0 && genRows.some((g) => !g.ts && g.steps.some((s) => !stepTimes.has(s)))) {
+    // Only a gen row without its own time and no known step time needs the older part of the transcript.
+    if (tail.startByte > 0 && genRows.some((g) => !g.ts && g.steps.length && !g.steps.some((s) => stepTimes.has(s)))) {
       for (const row of linesOf(readTranscriptRange(chat, 0, tail.startByte).buf).map(parseRow)) {
         const ts = row && Date.parse(row.created_at);
         if (row && Number.isFinite(row.step_index) && ts) stepTimes.set(row.step_index, ts);

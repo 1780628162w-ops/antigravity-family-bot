@@ -2871,6 +2871,87 @@ class FamilyLimitTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(all_rows()[after_first:], [], "delayed SQLite gen_metadata must not double-count")
 
+        # 8. Symlinked Antigravity root: hook (symlink path) <-> check (realpath) keeps known.file canonical without reset.
+        sym_target = self.sam / "sym_target"
+        write_db(sym_target, "sym1", [(0, b"not-protobuf")])
+        sym_link = self.sam / ".gemini/antigravity-sym"
+        sym_link.symlink_to(sym_target)
+        sym_tr_real = sym_target / "brain/sym1/.system_generated/logs/transcript_full.jsonl"
+        sym_tr_real.parent.mkdir(parents=True, exist_ok=True)
+        sym_tr_real.write_text(json.dumps({
+            "step_index": 1, "created_at": cur_iso, "model": "gemini-4-pro",
+            "input_tokens": 1100, "cache_read_tokens": 0, "output_tokens": 11,
+        }) + "\n", encoding="utf-8")
+        sym_tr_link = sym_link / "brain/sym1/.system_generated/logs/transcript_full.jsonl"
+        before_sym = len(all_rows())
+        self.assertEqual(self.hook("Stop", sym_tr_link, model="auto", conversationId="sym1"), {})
+        end = time.time() + 5
+        while (len(all_rows()) == before_sym or (fc / "send.lock").exists()) and time.time() < end:
+            time.sleep(0.05)
+        cur_sym = json.loads((fc / "chat-sym1").read_text(encoding="utf-8"))
+        self.assertEqual(cur_sym["file"], str(sym_tr_real.resolve()))
+        self.assertEqual(cur_sym["since"], 0)
+        # Even if a pre-fix cursor stored the un-resolved symlink path, upgrading keeps since=0 and avoids switched reset.
+        cur_sym["file"] = str(sym_tr_link)
+        (fc / "chat-sym1").write_text(json.dumps(cur_sym), encoding="utf-8")
+        with sym_tr_real.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "step_index": 2, "created_at": cur_iso, "model": "gemini-4-pro",
+                "input_tokens": 2200, "cache_read_tokens": 0, "output_tokens": 22,
+            }) + "\n")
+        self.node(self.installed, "check")
+        cur_sym2 = json.loads((fc / "chat-sym1").read_text(encoding="utf-8"))
+        self.assertEqual(cur_sym2["file"], str(sym_tr_real.resolve()))
+        self.assertEqual(cur_sym2["since"], 0)
+        self.assertEqual(sorted(r[1:6] for r in all_rows()[before_sym:]),
+                         [["gemini-4-pro", 1, 1100, 0, 11], ["gemini-4-pro", 1, 2200, 0, 22]])
+
+        # 9. Multi-step gen_metadata without embedded ts (ts=0, steps=[10,11,12] where 11/12 lack _tokens) stays incremental,
+        # while a step whose timestamp genuinely lives in the older prefix still back-scans [0, startByte).
+        ms_tr = product / "brain/multistep/.system_generated/logs/transcript_full.jsonl"
+        ms_tr.parent.mkdir(parents=True, exist_ok=True)
+        old_step2_sec = int(time.time()) - 180
+        old_step2_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_step2_sec))
+        prefix = (json.dumps({"step_index": 2, "created_at": old_step2_iso, "model": "gemini-4-neon",
+                              "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 1}) + "\n"
+                  + (json.dumps({"step_index": 1, "content": "A" * 1000}) + "\n") * 50)
+        ms_tr.write_text(prefix, encoding="utf-8")
+        prefix_bytes = ms_tr.stat().st_size
+        (fc / "chat-multistep").write_text(json.dumps({
+            "end": prefix_bytes, "line": 51, "step": 9, "genIdx": -1, "stepTs": [], "genSigs": [], "trSigs": [],
+            "sawTokens": True, "file": str(ms_tr.resolve()), "since": 0, "last": int(time.time() * 1000) - 5000,
+            "counted": 1, "blank": 0,
+        }), encoding="utf-8")
+        with ms_tr.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"step_index": 10, "created_at": cur_iso, "model": "gemini-4-neon",
+                                     "input_tokens": 5000, "cache_read_tokens": 10000, "output_tokens": 200}) + "\n")
+            handle.write(json.dumps({"step_index": 11, "created_at": cur_iso, "type": "TOOL_CALL"}) + "\n")
+            handle.write(json.dumps({"step_index": 12, "created_at": cur_iso, "type": "TOOL_RESULT"}) + "\n")
+        write_db(product, "multistep", [(0, self.encode_gen_metadata(
+            model="gemini-4-neon", inp=5000, cache_read=10000, out=200, ts_sec=None, steps=(10, 11, 12)))])
+        probe_js = self.sam / "probe_inc.js"
+        probe_src = (
+            self.installed.read_text(encoding="utf-8")
+            .replace("function readTranscriptRange(chat, fromByte = 0, limitByte = Infinity) {",
+                     'function readTranscriptRange(chat, fromByte = 0, limitByte = Infinity) { console.error("RR:" + fromByte + ":" + limitByte);')
+            .replace("({ hook, send: () => sendWaiting(false), flush: () => sendWaiting(true), check, test, updated, remove }[process.argv[2]] || setUp)();",
+                     'count({ hookEventName: "Stop", conversationId: process.argv[2], transcriptPath: process.argv[3] }, "auto");')
+        )
+        probe_js.write_text(probe_src, encoding="utf-8")
+        p1 = subprocess.run([f"{self.sam}/bin/node", str(probe_js), "multistep", str(ms_tr)],
+                            env=self.sam_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        reads1 = [line for line in p1.stderr.splitlines() if line.startswith("RR:")]
+        self.assertEqual(reads1, [f"RR:{prefix_bytes}:Infinity"], "must not re-read prefix when step 10 is already in stepTimes")
+        # Positive fallback: a gen row with ts=0 whose ONLY step (step 2) lives before startByte DOES back-scan once.
+        write_db(product, "multistep", [(1, self.encode_gen_metadata(
+            model="gemini-4-neon", inp=3000, out=100, ts_sec=None, steps=(2,)))])
+        p2 = subprocess.run([f"{self.sam}/bin/node", str(probe_js), "multistep", str(ms_tr)],
+                            env=self.sam_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        reads2 = [line for line in p2.stderr.splitlines() if line.startswith("RR:")]
+        self.assertTrue(any(line.startswith("RR:0:") for line in reads2), f"expected prefix backtrack for old step 2, got {reads2}")
+
     def test_counter_upgrade_from_legacy_state_does_not_recount(self):
         self.install_counter()
         fc = self.sam / ".family-counter"
