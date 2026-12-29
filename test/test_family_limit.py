@@ -226,7 +226,7 @@ class FamilyLimitTest(unittest.TestCase):
     def settle(self, *quota):
         """Checks, waits for the counters, and checks again."""
         self.check(*quota)
-        self.later(800)
+        self.later(950)
         self.check()
 
     def test_setup(self):
@@ -305,8 +305,8 @@ class FamilyLimitTest(unittest.TestCase):
         self.use(1, 3)
         self.check(0.96, 1)
         self.answers(0)
-        self.later(800)
-        self.use(2, 1, minutes_ago=14)  # This counter reports a little later.
+        self.later(960)
+        self.use(2, 1, minutes_ago=16)  # This counter reports a little later.
         self.check()
         self.answers(0)
         self.say(1, "/usage")
@@ -379,7 +379,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(0.99, 0.92)
         self.assertEqual(self.answers(4)[2:], [(1, "Gemini is back, and your share is full again."),
                                                (2, "Gemini is back, and your share is full again.")])
-        self.later(800)
+        self.later(950)
         self.check()
         self.say(1, "/usage")
         self.say(2, "/usage")
@@ -555,32 +555,31 @@ class FamilyLimitTest(unittest.TestCase):
         self.say(1, "/usage")
         self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
 
-        # A counter can find use later, in its check every hour.
+        # A counter can report slightly late (within the 1-hour lock window) and refine the unsettled drop.
         self.later(1000)
         self.check()
         self.settle(0.48, 1)
         self.assertEqual(percent(), 10)
-        self.later(4000)
-        self.use(1, 1, minutes_ago=85)
+        self.later(1200)
+        self.use(1, 1, minutes_ago=36)
         self.check()
         self.assertEqual(percent(), 20)
         self.answers(0)
 
-        # A report that comes even later corrects the last day, also what an older bot has saved. Here, two thirds of that
-        # drop were Kim's.
+        # A concurrent report arriving before lock-in refines the drop, also with legacy 4-tuple requests.
         def older(state):
             for person in state["people"].values():
                 person["requests"] = [request[:4] for request in person["requests"]]
         self.state(older)
         self.add("Kim", 2, 2)
-        self.use(2, 2, minutes_ago=85)
+        self.use(2, 2, minutes_ago=36)
         self.check()
         self.assertEqual(percent(), 13)
         self.web.sent.clear()
 
         # A report counts once, also if the counter sends it again. Someone who is taken out still pays for their use.
-        self.report(2, [85, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
-        self.report(2, [86, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
+        self.report(2, [36, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
+        self.report(2, [37, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
         self.check()
         self.assertEqual(percent(), 12)
         self.say(OWNER, "/remove Kim")
@@ -589,35 +588,30 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("\n- Taken out of the plan: 0.2 Pros\n", self.answers(2)[1][1])
         self.assertEqual(percent(), 12)
 
-        # After 2 hours, use that no counter reports is Unknown. Nobody is charged or asked.
-        self.later(1000)
+        # Unmatched use waits during settling; small Google wobbles are ignored, rebates trim unfinalized drops,
+        # and after 1 hour the remainder locks permanently into Unknown.
+        self.later(2000)
         self.check()
         self.settle(0.45, 1)
         self.say(OWNER, "/usage")
         self.assertNotIn("Unknown", self.answers(1)[0][1])
-        self.later(7000)
-        self.check()
-        self.assertEqual(percent(), 12)
-        self.say(OWNER, "/usage")
-        owner_view = self.answers(1)[0][1]
-        self.assertIn("\n- Unknown, used without a counter: 0.6 Pros\n", owner_view)
-        self.assertIn("\n- Used before I started counting: 10 Pros\n", owner_view)
 
         # Google's number can drop for a few minutes and come back. That is nobody's use.
-        self.later(1000)
-        self.check()
         for jump, readings in ((0.44, 4), (0.45, 1), (0.44, 3), (0.45, 5)):
             self.use(1, 1)
             self.check(jump, 1, times=readings)
             self.later(180)
-        self.settle()
         self.assertEqual(percent(), 12)
 
-        # What Google gives back comes off the newest use, so all shares together are always what is really used.
-        self.later(1000)
+        # What Google gives back before lock-in comes off the newest unfinalized drop.
         self.check(0.47, 1)
+        self.later(3000)
+        self.check()
+        self.assertEqual(percent(), 12)
         self.say(OWNER, "/usage")
-        self.assertIn("\n- Unknown, used without a counter: 0.2 Pros\n", self.answers(1)[0][1])
+        owner_view = self.answers(1)[0][1]
+        self.assertIn("\n- Unknown, used without a counter: 0.2 Pros\n", owner_view)
+        self.assertIn("\n- Used before I started counting: 10 Pros\n", owner_view)
         self.use(1, 4)
         self.settle(0.43, 1)
         self.assertEqual([chat for chat, _ in self.answers(2)], [OWNER, 1])
@@ -1173,7 +1167,7 @@ class FamilyLimitTest(unittest.TestCase):
         plist = self.sam / "Library/LaunchAgents/family-counter.plist"
         if sys.platform == "darwin":
             task = plistlib.loads(plist.read_bytes())
-            self.assertEqual((task["ProgramArguments"][1:], task["StartInterval"]), ([str(self.installed), "check"], 3600))
+            self.assertEqual((task["ProgramArguments"][1:], task["StartInterval"]), ([str(self.installed), "check"], 300))
             self.assertIn("bootstrap gui/", (self.sam / "launchctl.log").read_text())
         self.assertIn("Removed", self.node(self.program, "remove"))
         self.assertFalse(plist.exists())
@@ -1492,7 +1486,7 @@ class FamilyLimitTest(unittest.TestCase):
         for g_5h, c_5h in ((0.6, 0.5), (0.0, 0.0), (1.0, 1.0), (0.2, 0.1)):
             write_usage(1.0, g_5h, 1.0, c_5h)
             self.check()
-            self.later(800)
+            self.later(950)
             self.check()
         self.answers(0)
         self.say(1, "/usage")
@@ -1620,7 +1614,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.quota(0.90, 1.0)
         for _ in range(6):
             self.check(times=1)
-        self.later(800)
+        self.later(950)
         self.check(times=1)
         self.web.sent.clear()
         self.say(OWNER, "/usage")
@@ -1963,7 +1957,8 @@ class FamilyLimitTest(unittest.TestCase):
             self.assertNotEqual(healed, "not-hex!")
             xml = (fc / "task.xml").read_bytes().decode("utf-16")
             self.assertNotIn("NaN", xml)
-            self.assertIn(f"<StartBoundary>2026-01-01T00:{int(healed, 16) % 60:02d}:00</StartBoundary>", xml)
+            self.assertIn("<Interval>PT5M</Interval>", xml)
+            self.assertIn(f"<StartBoundary>2026-01-01T00:{int(healed, 16) % 5:02d}:00</StartBoundary>", xml)
             self.assertTrue((fc / "task").exists())
         self.assertIn("/Create /F /TN family-counter /XML", (self.sam / "schtasks.log").read_text(encoding="utf-8"))
         check_lock.unlink(missing_ok=True)
@@ -1982,7 +1977,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(300)
         self.check(times=5)
         self.check(0.94, 1)
-        self.later(800)
+        self.later(950)
         self.check()
         use_p1 = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
         self.assertAlmostEqual(use_p1["people"][self.code(2)]["used"]["Gemini"], 0.02, places=6)
@@ -2007,7 +2002,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(300)
         self.check(times=5)
         self.check(0.86, 1)
-        self.later(800)
+        self.later(950)
         self.check()
         after_warm = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
         self.assertAlmostEqual(after_warm["people"][self.code(2)]["used"]["Gemini"] - kim_before, 0.02, places=6)
@@ -2023,7 +2018,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(120)
         self.check(times=5)
         self.check(0.84, 1)
-        self.later(800)
+        self.later(950)
         self.check()
         used, size = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-hydrogen-high"]
         self.assertAlmostEqual(used, 0.02, places=6)
@@ -2298,6 +2293,615 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.answers(1), [(new_group, "Migrated.")])
         self.assertIn("- Person 1: before migration", asked())
 
+    @staticmethod
+    def _pb_varint(n):
+        out = bytearray()
+        n = int(n)
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _pb_field_varint(cls, field, val):
+        return cls._pb_varint((field << 3) | 0) + cls._pb_varint(val)
+
+    @classmethod
+    def _pb_field_bytes(cls, field, payload):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        return cls._pb_varint((field << 3) | 2) + cls._pb_varint(len(payload)) + payload
+
+    @classmethod
+    def encode_gen_metadata(cls, model="", inp=0, out=0, cache_read=0, cache_write=0, thinking=0,
+                            ts_sec=None, steps=(), gen_id="", display_model=""):
+        usage = b""
+        if inp:
+            usage += cls._pb_field_varint(2, inp)
+        if out:
+            usage += cls._pb_field_varint(3, out)
+        if cache_write:
+            usage += cls._pb_field_varint(4, cache_write)
+        if cache_read:
+            usage += cls._pb_field_varint(5, cache_read)
+        if thinking:
+            usage += cls._pb_field_varint(9, thinking)
+        chat = b""
+        if usage:
+            chat += cls._pb_field_bytes(4, usage)
+        if ts_sec is not None:
+            ts_msg = cls._pb_field_varint(1, int(ts_sec)) + cls._pb_field_varint(2, 0)
+            chat += cls._pb_field_bytes(9, cls._pb_field_bytes(4, ts_msg))
+        if model:
+            chat += cls._pb_field_bytes(19, model)
+        if display_model:
+            chat += cls._pb_field_bytes(21, display_model)
+        blob = cls._pb_field_bytes(1, chat)
+        if steps:
+            packed = b"".join(cls._pb_varint(s) for s in steps)
+            blob += cls._pb_field_bytes(2, packed)
+        if gen_id:
+            blob += cls._pb_field_bytes(4, gen_id)
+        return blob
+
+    def test_special_reset_gift_clears_finalized_usage(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.add("Kim", 5, 2)
+
+        # Family uses 14% total (<= 20%): 1.2 Pros Sam + 0.8 Pros Kim finalized, plus 0.8 Pros Unknown locked.
+        self.report(1, [0, "gemini-4-pro", 3, 600000, 0, 0, "g1"])
+        self.report(2, [0, "gemini-4-pro", 2, 400000, 0, 0, "g2"])
+        self.settle(0.90, 1)
+        self.later(4000)
+        self.check()
+        self.settle(0.86, 1)  # 0.04 (0.8 Pros) with no reports -> locks to Unknown after 1 hour.
+        self.later(4000)
+        self.check()
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        before = self.answers(1)[0][1]
+        self.assertIn("- Sam: 1.2 of 5 Pros (24%)", before)
+        self.assertIn("- Kim: 0.8 of 5 Pros (16%)", before)
+        self.assertIn("- Unknown, used without a counter: 0.8 Pros", before)
+
+        # Official mid-week surprise reset gift: quota refills to 100% with the SAME reset_time.
+        self.check(1.0, 1.0)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        after = self.answers(1)[0][1]
+        self.assertIn("Gemini: 0% used, 100% left (20 of 20 Pros)", after)
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", after)
+        self.assertIn("- Kim: 0 of 5 Pros (0%)", after)
+        self.assertNotIn("Unknown", after)
+        self.assertNotIn("gemini-4-pro:", after)
+        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(use_data["quotas"]["Gemini"]["low"], 1.0, places=6)
+        self.assertEqual(use_data["people"][self.code(1)]["requests"], [])
+        self.assertIn("[reset:gift_full_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+        self.assertIn("reason=gift_full_reset", (self.folder / "bot.log").read_text(encoding="utf-8"))
+
+        # Next 1% drop tracks immediately (not swallowed by a stuck low) and pre-gift work cannot leak in.
+        self.report(2, [0, "gemini-4-pro", 1, 200000, 0, 0, "g3"])
+        self.settle(0.99, 1.0)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        post = self.answers(1)[0][1]
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", post)
+        self.assertIn("- Kim: 0.2 of 5 Pros (4%)", post)
+
+    def test_partial_bonus_gift_and_small_rebate_distinction(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+
+        # 1. Small 1% wobble right after week start (no finalized usage) stays a rebate, never a reset.
+        self.check(0.99, 1.0)
+        self.check(1.0, 1.0)
+        use_wobble = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(use_wobble["quotas"]["Gemini"].get("audit", []), [])
+        self.assertAlmostEqual(use_wobble["quotas"]["Gemini"]["low"], 1.0, places=6)
+
+        # 2. Finalized usage followed by small 2% Google wobble stays a rebate (no reset, no double-charge).
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "r1"])
+        self.settle(0.95, 1.0)
+        self.later(4000)
+        self.check()
+        self.check(0.97, 1.0)
+        self.check(0.95, 1.0)
+        use_rebate = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(use_rebate["people"][self.code(1)]["used"]["Gemini"], 0.05, places=6)
+        self.assertFalse(any(e.get("kind") == "reset" for e in use_rebate["quotas"]["Gemini"].get("audit", [])))
+
+        # 3. Official mid-week partial bonus gift (0.40 -> 0.75 with all drops finalized) triggers clean reset.
+        self.report(1, [0, "gemini-4-pro", 20, 4000000, 0, 0, "r2"])
+        self.settle(0.40, 1.0)
+        self.later(4000)
+        self.check()
+        self.check(0.75, 1.0)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        gifted = self.answers(1)[0][1]
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", gifted)
+        self.assertIn("- Used before I started counting: 5 Pros", gifted)
+        self.assertIn("[reset:gift_partial_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+        # Subsequent drop from 0.75 -> 0.73 charges cleanly.
+        self.report(1, [0, "gemini-4-pro", 2, 500000, 0, 0, "r3"])
+        self.settle(0.73, 1.0)
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        self.assertIn("- Sam: 0.4 of 5 Pros (8%)", self.answers(1)[0][1])
+
+    def test_reset_boundary_race_does_not_overwrite_or_fake_drop(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "race1"])
+        self.settle(0.90, 1.0)
+        self.later(4000)
+        self.check()
+
+        # Google advances reset_time by +7 days BEFORE remaining_fraction jumps back to 1.0.
+        next_reset = "2030-01-09T06:09:09Z"
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": next_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        mid = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(mid["quotas"]["Gemini"]["reset"], RESET, "old reset must NOT be overwritten during race")
+        self.assertEqual(mid["quotas"]["Gemini"]["drops"], [], "no fake drop may be fabricated")
+        self.assertAlmostEqual(mid["people"][self.code(1)]["used"]["Gemini"], 0.10, places=6)
+
+        # Next poll: remaining_fraction refreshes to 1.0 -> clean early_reset with zero fake drops.
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": next_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        done = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(done["quotas"]["Gemini"]["reset"], next_reset)
+        self.assertEqual(done["quotas"]["Gemini"]["drops"], [])
+        self.assertAlmostEqual(done["people"][self.code(1)]["used"]["Gemini"], 0.0, places=6)
+        self.assertIn("[reset:early_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+        # Timeout fallback: once the old reset_time passes (sched_due) and Google publishes next week's reset_time
+        # while left stays 0.85 for >= RESET_RACE_GRACE, cut over cleanly with start=0.85 (no fake 15% drop).
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "race2"])
+        self.settle(0.85, 1.0)
+        self.later(4000)
+        self.check()
+        self.end_week(60)
+        later_reset = "2030-01-16T06:09:09Z"
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.85, "reset_time": later_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 1000))
+        self.check(times=1)
+        cut = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(cut["quotas"]["Gemini"]["reset"], later_reset)
+        self.assertAlmostEqual(cut["quotas"]["Gemini"]["start"], 0.85, places=6)
+        self.assertEqual(cut["quotas"]["Gemini"]["drops"], [])
+        self.assertAlmostEqual(cut["people"][self.code(1)]["used"]["Gemini"], 0.0, places=6)
+
+    def test_auto_heal_corrupted_state_and_manual_reset_command(self):
+        self.start_bot()
+        self.add("Sam", 2, 1)
+        self.add("Kim", 2, 2)
+        sam_code, kim_code = self.code(1), self.code(2)
+
+        # Inject corrupted legacy use.json: 100% left, low stuck at 0.86, leftover finalized shares + Unknown.
+        def corrupt(state):
+            state.setdefault("costs", {})["Gemini"] = {"gemini-4-pro": [0.04, 2000000.0]}
+            state["quotas"]["Gemini"].update(start=1.0, low=0.86, left=1.0, unknown=0.04, drops=[])
+            state["quotas"]["Gemini"]["final"] = {
+                "used": {sam_code: 0.06, kim_code: 0.04}, "unknown": 0.04,
+                "costs": {"gemini-4-pro": [0.04, 2000000.0]}, "until": time.time() - 7200,
+            }
+            state["people"].setdefault(sam_code, {"requests": [], "used": {}, "told": {}, "counter": True})["used"]["Gemini"] = 0.06
+            state["people"].setdefault(kim_code, {"requests": [], "used": {}, "told": {}, "counter": True})["used"]["Gemini"] = 0.04
+
+        self.state(corrupt)
+        self.check(1.0, 1.0, times=1)
+        healed = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(healed["quotas"]["Gemini"]["low"], 1.0, places=6)
+        self.assertAlmostEqual(healed["quotas"]["Gemini"]["unknown"], 0.0, places=6)
+        self.assertAlmostEqual(healed["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+        self.assertAlmostEqual(healed["people"][kim_code]["used"]["Gemini"], 0.0, places=6)
+        self.assertIn("gemini-4-pro", healed["costs"]["Gemini"], "healthy learned costs are preserved")
+        self.assertIn("[reset:auto_heal]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+        # Sam hits 100% on Gemini (paused) and 50% on Claude.
+        self.use(1, 5, 5)
+        self.settle(0.88, 0.95)
+        self.web.sent.clear()
+        self.assertEqual(list(self.pause(1)), ["gemini"])
+
+        # Non-owner cannot trigger /reset.
+        self.say(1, "/reset")
+        self.assertIn("your share of the family plan", self.answers(1)[0][1])
+        self.assertEqual(list(self.pause(1)), ["gemini"])
+
+        # Owner /reset invalid target shows usage hint and changes nothing.
+        self.say(OWNER, "/reset invalid")
+        self.assertIn("Write /reset, /reset gemini, or /reset claude.", self.answers(1)[0][1])
+
+        # Owner /reset gemini resets only Gemini, unpauses Sam, and leaves Claude intact.
+        self.say(OWNER, "/reset gemini")
+        reply = self.answers(1)[0][1]
+        self.assertIn("Reset Gemini to the current quota.", reply)
+        self.assertIn("- Sam: 0 of 2 Pros (0%)", reply)
+        self.assertEqual(self.pause(1), {}, "manual /reset immediately lifts pause")
+        post_gem = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(post_gem["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+        self.assertAlmostEqual(post_gem["people"][sam_code]["used"]["Claude and GPT"], 0.05, places=6)
+        self.assertIn("[reset:manual_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+        # Owner /reset claude resets Claude too.
+        self.say(OWNER, "/reset claude")
+        self.assertIn("Reset Claude and GPT to the current quota.", self.answers(1)[0][1])
+        post_all = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(post_all["people"][sam_code]["used"]["Claude and GPT"], 0.0, places=6)
+
+    def test_unknown_lock_immutability_and_no_rounding_lookback(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        self.add("Kim", 5, 2)
+        self.add("Lee", 5, 3)
+
+        # 1. Exact bug repro: 0.8 Pros (0.04) uncounted drop locks into Unknown after 1 hour.
+        # Later reports arriving 8 hours later from 3 members MUST NOT steal or split locked Unknown.
+        self.settle(0.96, 1.0)
+        self.later(3000)
+        self.check()
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        locked_view = self.answers(1)[0][1]
+        self.assertIn("- Unknown, used without a counter: 0.8 Pros", locked_view)
+        self.assertNotIn("Recent Gemini drops (audit):", locked_view, "Telegram /usage stays concise")
+        usage_md = (self.home / "family-usage.md").read_text(encoding="utf-8")
+        self.assertIn("Recent Gemini drops (audit):", usage_md)
+        self.assertIn("[locked:no_reports] -> Unknown 0.8", usage_md)
+
+        # Advance 7 more hours (8h after drop); 3 people send late reports whose timestamps fall in that drop's window.
+        self.later(7 * 3600)
+        for chat, req_id in ((1, "l1"), (2, "l2"), (3, "l3")):
+            self.report(chat, [8 * 60, "gemini-4-pro", 3, 500000, 0, 0, req_id])
+        self.check()
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        after_late = self.answers(1)[0][1]
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", after_late)
+        self.assertIn("- Kim: 0 of 5 Pros (0%)", after_late)
+        self.assertIn("- Lee: 0 of 5 Pros (0%)", after_late)
+        self.assertIn("- Unknown, used without a counter: 0.8 Pros", after_late)
+
+        # 2. Abolished 2-hour ROUNDING lookback: a 1% (0.01) drop does NOT sweep in Sam's request from 90 min ago.
+        self.report(1, [0, "gemini-4-pro", 2, 500000, 0, 0, "old90"])
+        self.check()
+        self.later(90 * 60)
+        self.check()  # Refresh quota["at"] right before the uncounted 1% drop.
+        self.settle(0.95, 1.0)
+        self.later(3000)
+        self.check()
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        no_round = self.answers(1)[0][1]
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", no_round)
+        self.assertIn("- Unknown, used without a counter: 1 Pro", no_round)
+
+        # 3. Wide-gap bot outage (> 30 min): Sam made one tiny chat during a 2h outage with a 0.06 (1.2 Pros) drop.
+        # Sam pays at most their plausible ceiling (~0.02 Pros), remainder locks into Unknown with reason=wide_gap.
+        self.later(7200)  # Bot offline for 2 hours without intermediate check().
+        self.report(1, [30, "gemini-4-pro", 1, 5000, 0, 0, "tiny_gap"])
+        self.settle(0.89, 1.0)
+        self.later(3000)
+        self.check()
+        self.web.sent.clear()
+        self.say(OWNER, "/usage")
+        gap_view = self.answers(1)[0][1]
+        self.assertIn("- Sam: 0 of 5 Pros (0%)", gap_view)
+        self.assertIn("- Unknown, used without a counter: 2.2 Pros", gap_view)
+        self.assertIn("[locked:wide_gap]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+    def test_heavy_model_ceiling_and_real_antigravity_model_ids(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+
+        # Solo Claude Opus 5.5 High (60k weighted tokens) cleanly explains a 0.04 (0.8 Pros) drop and learns cost.
+        self.report(1, [0, "claude-opus-5-5-high", 3, 30000, 0, 5000, "op1"])
+        self.settle(1.0, 0.96)
+        self.later(3000)
+        self.check()
+        use_op = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(use_op["people"][self.code(1)]["used"]["Claude and GPT"], 0.04, places=6)
+        self.assertAlmostEqual(use_op["quotas"]["Claude and GPT"]["unknown"], 0.0, places=6)
+        self.assertIn("claude-opus-5-5-high", use_op["costs"]["Claude and GPT"])
+
+        # Tiny 4,000-token Opus chat STILL cannot absorb an uncounted 0.04 (0.8 Pros) drop.
+        self.later(1000)
+        self.check()
+        self.report(1, [0, "claude-opus-5-5-high", 1, 2200, 0, 300, "op_tiny"])
+        self.settle(1.0, 0.92)
+        self.later(3000)
+        self.check()
+        use_tiny = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertGreater(use_tiny["quotas"]["Claude and GPT"]["unknown"], 0.03)
+        self.assertLess(use_tiny["people"][self.code(1)]["used"]["Claude and GPT"], 0.05)
+
+        # Real gen_metadata served model IDs bucket cleanly into Gemini vs Claude and GPT.
+        self.run_python("-c", (
+            "import family_limit as f\n"
+            "for m in ('gemini-4-argon-trial', 'gemini-4-hydrogen-tiered-xhigh', 'gemini-3.8-flash-tiered', 'antigravity-default'):\n"
+            "    norm = f.model_name(m)\n"
+            "    assert norm == m, (m, norm)\n"
+            "    assert f.quota_of(norm) == 'Gemini', (m, norm)\n"
+            "for m in ('claude-opus-5-5-high', 'claude-sonnet-5-5-medium', 'Orchestrator (Claude Opus 5.5)'):\n"
+            "    assert f.quota_of(f.model_name(m)) == 'Claude and GPT', m\n"
+        ))
+
+    def test_counter_gen_metadata_protobuf_dual_source_and_fast_flush(self):
+        self.install_counter()
+        fc = self.sam / ".family-counter"
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True)
+
+        def write_db(folder, cid, rows):
+            db = folder / f"conversations/{cid}.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.closing(sqlite3.connect(db)) as base:
+                base.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+                base.executemany("INSERT INTO gen_metadata VALUES (?, ?, ?)", [(idx, blob, len(blob)) for idx, blob in rows])
+                base.commit()
+            return db
+
+        def all_rows():
+            return [row for report in self.reports() for row in report["use"]]
+
+        now_sec = int(time.time()) + 1
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_sec))
+
+        # 1. Desktop IDE chat: transcript_full.jsonl OMITS "model", hooks never fire, but gen_metadata protobuf
+        # has exact served model claude-opus-5-5-high + input/cache_write/cache_read/output + retry + continuation!
+        blob0 = self.encode_gen_metadata(
+            model="claude-opus-5-5-high", inp=50000, out=4000, cache_read=80000, cache_write=2000,
+            ts_sec=now_sec, steps=(1,), gen_id="cid1:resp1",
+        )
+        blob1 = self.encode_gen_metadata(
+            model="", inp=10000, out=1000, cache_read=0,
+            ts_sec=now_sec, steps=(), gen_id="cid1:retry1",  # Retry not in transcript, inherits lastModel!
+        )
+        write_db(product, "ide1", [(0, blob0), (1, blob1)])
+        ide_tr = product / "brain/ide1/.system_generated/logs/transcript_full.jsonl"
+        ide_tr.parent.mkdir(parents=True, exist_ok=True)
+        ide_tr.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso,
+            "input_tokens": 50000, "cache_read_tokens": 80000, "output_tokens": 4000,
+        }) + "\n", encoding="utf-8")
+
+        before = len(all_rows())
+        self.node(self.installed, "check")
+        got = [r[1:6] for r in all_rows()[before:]]
+        self.assertEqual(got, [["claude-opus-5-5-high", 2, 62000, 80000, 5000]])
+
+        # Firing PostInvocation + Stop + check again on the same chat emits 0 duplicate rows.
+        before_dup = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", ide_tr, model="auto", conversationId="ide1"), {})
+        self.assertEqual(self.hook("Stop", ide_tr, model="auto", conversationId="ide1"), {})
+        self.node(self.installed, "check")
+        self.assertEqual(all_rows()[before_dup:], [])
+
+        # End-to-end verification: server attributes a Claude and GPT drop (0.04 = 0.8 Pros) to Sam with 0 Unknown!
+        self.settle(1.0, 0.96)
+        self.later(3000)
+        self.check()
+        use_e2e = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(use_e2e["people"][self.code(1)]["used"]["Claude and GPT"], 0.04, places=6)
+        self.assertAlmostEqual(use_e2e["quotas"]["Claude and GPT"]["unknown"], 0.0, places=6)
+
+        # 2. Chunked transcript fallback when gen_metadata contains non-protobuf bytes + XDG root + backup exclusion.
+        xdg_root = self.sam / ".config/antigravity"
+        write_db(xdg_root, "chunked", [(0, b"not-protobuf")])
+        chunk_dir = xdg_root / "brain/chunked/.system_generated/logs/chunks/transcript_full"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        (chunk_dir / "00000001.jsonl").write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-argon",
+            "input_tokens": 11000, "cache_read_tokens": 0, "output_tokens": 100,
+        }) + "\n", encoding="utf-8")
+        (chunk_dir / "00000002.jsonl").write_text(json.dumps({
+            "step_index": 2, "created_at": now_iso, "model": "gemini-4-argon",
+            "input_tokens": 9000, "cache_read_tokens": 0, "output_tokens": 200,
+        }) + "\n", encoding="utf-8")
+        # Backup folder must be excluded even if it holds a valid protobuf DB.
+        backup_root = self.sam / ".gemini/antigravity-backup"
+        write_db(backup_root, "bak1", [(0, self.encode_gen_metadata(
+            model="gemini-4-pro", inp=99999, out=999, ts_sec=now_sec, steps=(1,), gen_id="bak:1"))])
+
+        before_chunk = len(all_rows())
+        self.node(self.installed, "check")
+        self.assertEqual([r[1:6] for r in all_rows()[before_chunk:]], [["gemini-4-argon", 2, 20000, 0, 300]])
+
+        # 3. Active (non-idle) long-running chat: harvests steps older than ACTIVE_GRACE_MS while skipping brand-new ones.
+        (fc / "since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
+        (fc / "states.json").write_text("{}", encoding="utf-8")
+        old_step_ts = int(time.time()) - 5
+        fresh_step_ts = int(time.time()) + 5
+        write_db(product, "active1", [
+            (0, self.encode_gen_metadata(model="gemini-4-neon", inp=7000, out=70, ts_sec=old_step_ts, steps=(1,), gen_id="act:1")),
+            (1, self.encode_gen_metadata(model="gemini-4-neon", inp=8000, out=80, ts_sec=fresh_step_ts, steps=(2,), gen_id="act:2")),
+        ])
+        active_env = {**self.sam_env, "FAMILY_COUNTER_IDLE_MS": "120000", "FAMILY_COUNTER_ACTIVE_GRACE_MS": "1000"}
+        before_active = len(all_rows())
+        res = subprocess.run([f"{self.sam}/bin/node", str(self.installed), "check"],
+                             env=active_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([r[1:6] for r in all_rows()[before_active:]], [["gemini-4-neon", 1, 7000, 0, 70]])
+        self.assertEqual(json.loads((fc / "states.json").read_text(encoding="utf-8")), {}, "active chat not judged broken/missed")
+        # Once active1 becomes idle, the deferred fresh step 2 is harvested cleanly without loss.
+        before_idle_harvest = len(all_rows())
+        self.node(self.installed, "check")
+        self.assertEqual([r[1:6] for r in all_rows()[before_idle_harvest:]], [["gemini-4-neon", 1, 8000, 0, 80]])
+
+        # 4. Fast Stop flush wakes up a long BATCH_MS sleeper quickly (<= 2.5s instead of 15s).
+        fast_env = {**self.sam_env, "FAMILY_COUNTER_BATCH_MS": "15000", "FAMILY_COUNTER_FLUSH_MS": "50"}
+        fast_chat = self.sam / "fast_flush.jsonl"
+        fast_chat.write_text(json.dumps({
+            "step_index": 1, "created_at": now_iso, "model": "gemini-4-pro",
+            "input_tokens": 4444, "cache_read_tokens": 0, "output_tokens": 44,
+        }) + "\n", encoding="utf-8")
+        hook_cmd = json.loads(self.hooks.read_text(encoding="utf-8"))["family-counter"]["PostInvocation"][0]["command"]
+        before_fast = len(all_rows())
+        t0 = time.monotonic()
+        for ev in ("PostInvocation", "Stop"):
+            payload = json.dumps({"hookEventName": ev, "modelName": "gemini-4-pro", "conversationId": "fast1",
+                                  "rootConversationId": "fast1", "transcriptPath": str(fast_chat), "invocationNum": 0})
+            p = subprocess.run(hook_cmd, shell=True, env=fast_env, input=payload, capture_output=True, text=True, timeout=10)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        end = time.time() + 4
+        while len(all_rows()) == before_fast and time.time() < end:
+            time.sleep(0.05)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.5, f"Stop should flush quickly instead of waiting 15s (took {elapsed:.2f}s)")
+        self.assertEqual([r[1:6] for r in all_rows()[before_fast:]], [["gemini-4-pro", 1, 4444, 0, 44]])
+
+        # 5. Idle 5-minute background check with SYNC_MS=3600000 sends zero relay POSTs when nothing changed.
+        (fc / "synced").write_text("", encoding="utf-8")
+        before_relayed = len(self.web.relayed)
+        idle_env = {**self.sam_env, "FAMILY_COUNTER_SYNC_MS": "3600000", "FAMILY_COUNTER_IDLE_MS": "120000"}
+        res = subprocess.run([f"{self.sam}/bin/node", str(self.installed), "check"],
+                             env=idle_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(self.web.relayed), before_relayed)
+
+        # 6. Cross-source dedup when gen_metadata step_index is off by +1 from transcript_full.jsonl.
+        cur_sec = int(time.time()) + 1
+        cur_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cur_sec))
+        write_db(product, "offby1", [(0, self.encode_gen_metadata(
+            model="claude-opus-5-5-high", inp=12000, out=900, cache_read=20000, cache_write=1500,
+            ts_sec=cur_sec, steps=(9,), gen_id="off1:r1",
+        ))])
+        off_tr = product / "brain/offby1/.system_generated/logs/transcript_full.jsonl"
+        off_tr.parent.mkdir(parents=True, exist_ok=True)
+        off_tr.write_text(json.dumps({
+            "step_index": 10, "created_at": cur_iso,
+            "input_tokens": 12000, "cache_read_tokens": 20000, "output_tokens": 900,
+        }) + "\n", encoding="utf-8")
+        before_off = len(all_rows())
+        self.node(self.installed, "check")
+        self.assertEqual([r[1:6] for r in all_rows()[before_off:]], [["claude-opus-5-5-high", 1, 13500, 20000, 900]])
+
+        # 7. Cross-source dedup when PostInvocation reads transcript BEFORE SQLite commits gen_metadata (empty steps).
+        oo_tr = product / "brain/outorder/.system_generated/logs/transcript_full.jsonl"
+        oo_tr.parent.mkdir(parents=True, exist_ok=True)
+        oo_tr.write_text(json.dumps({
+            "step_index": 1, "created_at": cur_iso, "model": "gemini-4-pro",
+            "input_tokens": 15000, "cache_read_tokens": 5000, "output_tokens": 600,
+        }) + "\n", encoding="utf-8")
+        before_oo = len(all_rows())
+        self.assertEqual(self.hook("PostInvocation", oo_tr, model="gemini-4-pro", conversationId="outorder"), {})
+        end = time.time() + 5
+        while len(all_rows()) == before_oo and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual([r[1:6] for r in all_rows()[before_oo:]], [["gemini-4-pro", 1, 15000, 5000, 600]])
+        # Now SQLite flushes gen_metadata with empty steps and matching (rawInput, cached, output).
+        write_db(product, "outorder", [(0, self.encode_gen_metadata(
+            model="gemini-4-pro", inp=15000, out=600, cache_read=5000, cache_write=500,
+            ts_sec=cur_sec, steps=(), gen_id="oo:r1",
+        ))])
+        after_first = len(all_rows())
+        self.assertEqual(self.hook("Stop", oo_tr, model="gemini-4-pro", conversationId="outorder"), {})
+        self.node(self.installed, "check")
+        time.sleep(0.5)
+        self.assertEqual(all_rows()[after_first:], [], "delayed SQLite gen_metadata must not double-count")
+
+    def test_counter_upgrade_from_legacy_state_does_not_recount(self):
+        self.install_counter()
+        fc = self.sam / ".family-counter"
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True, exist_ok=True)
+        install_since = int((time.time() - 3 * 86400) * 1000)
+        (fc / "since").write_text(str(install_since), encoding="utf-8")
+
+        def write_db(cid, rows):
+            db = product / f"conversations/{cid}.db"
+            with contextlib.closing(sqlite3.connect(db)) as base:
+                base.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
+                base.executemany("INSERT INTO gen_metadata VALUES (?, ?, ?)", [(idx, blob, len(blob)) for idx, blob in rows])
+                base.commit()
+            return db
+
+        def all_rows():
+            return [row for report in self.reports() for row in report["use"]]
+
+        # 1. Legacy chat-<id> cursor (no genIdx) with historical retries and timestamp-less rows -> zero recount.
+        old_sec = int(time.time()) - 2 * 86400
+        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_sec))
+        write_db("legacy1", [
+            (0, self.encode_gen_metadata(model="claude-opus-5-5-high", inp=50000, out=4000, ts_sec=old_sec, steps=(1,), gen_id="a")),
+            (1, self.encode_gen_metadata(model="claude-opus-5-5-high", inp=9000, out=900, ts_sec=old_sec, steps=(), gen_id="retry1")),
+            (2, self.encode_gen_metadata(model="claude-opus-5-5-high", inp=60000, out=5000, steps=(2,), gen_id="b")),
+            (3, self.encode_gen_metadata(model="claude-opus-5-5-high", inp=7000, out=700, steps=(), gen_id="retry2")),
+        ])
+        tr1 = product / "brain/legacy1/.system_generated/logs/transcript_full.jsonl"
+        tr1.parent.mkdir(parents=True, exist_ok=True)
+        tr1.write_text("".join(json.dumps(line) + "\n" for line in (
+            {"step_index": 1, "created_at": old_iso, "input_tokens": 50000, "cache_read_tokens": 0, "output_tokens": 4000},
+            {"step_index": 2, "created_at": old_iso, "input_tokens": 60000, "cache_read_tokens": 0, "output_tokens": 5000},
+        )), encoding="utf-8")
+        (fc / "chat-legacy1").write_text(json.dumps({
+            "end": tr1.stat().st_size, "line": 2, "step": 2, "file": str(tr1),
+            "since": 0, "last": old_sec * 1000, "counted": 2, "blank": 0,
+        }), encoding="utf-8")
+
+        before = len(all_rows())
+        self.assertEqual(self.hook("Stop", tr1, model="auto", conversationId="legacy1"), {})
+        self.node(self.installed, "check")
+        time.sleep(0.3)
+        self.assertEqual(all_rows()[before:], [], "historical gen_metadata rows must not be re-emitted on upgrade")
+        migrated = json.loads((fc / "chat-legacy1").read_text(encoding="utf-8"))
+        self.assertEqual(migrated["genIdx"], 3)
+
+        # New turn after upgrade in legacy1 IS counted cleanly.
+        now_sec = int(time.time())
+        write_db("legacy1", [
+            (4, self.encode_gen_metadata(model="claude-opus-5-5-high", inp=11000, out=800, ts_sec=now_sec, steps=(3,), gen_id="c")),
+        ])
+        self.assertEqual(self.hook("Stop", tr1, model="auto", conversationId="legacy1"), {})
+        end = time.time() + 5
+        while len(all_rows()) == before and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual([r[1:6] for r in all_rows()[before:]], [["claude-opus-5-5-high", 1, 11000, 0, 800]])
+
+        # 2. Legacy chats.json entry without genIdx (and no chat-<id> file, no transcript) -> migrates on PreInvocation.
+        write_db("legacy2", [
+            (0, self.encode_gen_metadata(model="gemini-4-pro", inp=30000, out=2000, steps=(), gen_id="l2:0")),
+        ])
+        chats_json = json.loads((fc / "chats.json").read_text(encoding="utf-8"))
+        chats_json["legacy2"] = {"at": old_sec * 1000, "made": 1, "counted": 0, "blank": 0}
+        # 3. Empty DB recorded by new setUp() with genIdx: -1 -> first turn row 0 MUST still count.
+        write_db("empty_setup", [])
+        chats_json["empty_setup"] = {"at": old_sec * 1000, "made": 0, "genIdx": -1, "counted": 0, "blank": 0}
+        (fc / "chats.json").write_text(json.dumps(chats_json), encoding="utf-8")
+
+        before2 = len(all_rows())
+        self.assertEqual(self.hook("PreInvocation", self.sam / "none.jsonl", model="gemini-4-pro", conversationId="legacy2"), {})
+        self.assertEqual(json.loads((fc / "chat-legacy2").read_text(encoding="utf-8"))["genIdx"], 0)
+        write_db("legacy2", [
+            (1, self.encode_gen_metadata(model="gemini-4-pro", inp=4000, out=400, ts_sec=now_sec, steps=(1,), gen_id="l2:1")),
+        ])
+        write_db("empty_setup", [
+            (0, self.encode_gen_metadata(model="gemini-4-neon", inp=6000, out=600, ts_sec=now_sec, steps=(1,), gen_id="es:0")),
+        ])
+        self.node(self.installed, "check")
+        got2 = sorted([r[1:6] for r in all_rows()[before2:]])
+        self.assertEqual(got2, [["gemini-4-neon", 1, 6000, 0, 600], ["gemini-4-pro", 1, 4000, 0, 400]])
+
 
 if __name__ == "__main__":
     unittest.main()
+
