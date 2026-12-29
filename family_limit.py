@@ -61,7 +61,6 @@ LOG = FOLDER / "bot.log"
 SERVICE = "family-limit.bot"
 TELEGRAM = os.environ.get("FAMILY_LIMIT_TELEGRAM") or "https://api.telegram.org"
 DEFAULT_RELAY = "https://ntfy.sh"
-RELAY = (os.environ.get("FAMILY_LIMIT_RELAY") or DEFAULT_RELAY).rstrip("/")  # Carries the counts to this computer.
 TITLE = "Our Antigravity family plan"
 PROS = 20  # Every Pro is one twentieth of the weekly plan.
 QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}  # Only weekly quotas; 5-hour limits are never counted.
@@ -124,10 +123,52 @@ WATCH_RULE = """[You are in charge of the counters, and this chat is only about 
 and has already told the owner about a new problem in Telegram. The owner can ask you about the counters here. For a question, read \
 {usage} first, because it has the newest state. For this message, use no tool, and say in one or two short sentences how the counters are.]"""
 OFFLINE = (OSError, ValueError, http.client.HTTPException)
+_cache_lock = threading.Lock()
+_file_cache = {}
+
+
+def finite(value, low=None, high=None):
+    return (not isinstance(value, bool)
+            and (isinstance(value, int) or isinstance(value, float) and math.isfinite(value))
+            and (low is None or value >= low)
+            and (high is None or value <= high))
 
 
 def load(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def cached_text(path):
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    sig = (st.st_mtime_ns, st.st_size)
+    with _cache_lock:
+        hit = _file_cache.get(path)
+        if hit and hit[0] == sig:
+            return hit[1]
+    text = path.read_text(encoding="utf-8")
+    with _cache_lock:
+        _file_cache[path] = (sig, text)
+    return text
+
+
+def cached_release():
+    try:
+        st = RELEASE.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    key = (RELEASE, "json")
+    with _cache_lock:
+        hit = _file_cache.get(key)
+        if hit and hit[0] == sig:
+            return dict(hit[1])
+    data = json.loads(RELEASE.read_text(encoding="utf-8"))
+    with _cache_lock:
+        _file_cache[key] = (sig, data)
+    return dict(data)
 
 
 def write_atomic(path, text):
@@ -142,6 +183,9 @@ def write_atomic(path, text):
             os.fsync(file.fileno())  # A power cut must not leave an empty file.
         os.chmod(draft, 0o600)
         draft.replace(path)
+        with _cache_lock:
+            _file_cache.pop(path, None)
+            _file_cache.pop((path, "json"), None)
     except BaseException:
         if fd is not None:
             try:
@@ -212,7 +256,7 @@ def read_quota():
                 continue
             left = bucket.get("remaining_fraction")
             if left is not None:
-                if isinstance(left, bool) or not (isinstance(left, int) or isinstance(left, float) and math.isfinite(left)):
+                if not finite(left):
                     continue
                 left = 0.0 if left <= 0 else 1.0 if left >= 1 else float(left)
             try:
@@ -302,7 +346,7 @@ use_lock = threading.Lock()  # Serializes use.json updates between check() and /
 
 
 def check():
-    """Reads the quota once and sends everything that is new."""
+    """Reads the quota once and sends everything that is new, without holding use_lock across network I/O."""
     raw_readings = try_quota()
     with use_lock:
         bot, use = load(BOT), load(USE)
@@ -315,20 +359,56 @@ def check():
         lines = plan_news(readings, use.setdefault("plan", {}))
         if lines:
             unsent += [[chat, "\n".join([TITLE, *lines])] for chat in (bot["owner"], *map(int, bot["groups"]))]
-        deliver(bot, use)  # First, so a problem with the shares can't stop it.
-        collect(bot, use)
-        bot = load(BOT)
+        first_batch = list(unsent)
+        save(USE, use)
+
+    sent1 = deliver_batch(bot, first_batch)  # First, so a problem with the shares can't stop it.
+
+    with use_lock:
+        bot, use = load(BOT), load(USE)
+        drop_sent(use, sent1)
+        try:
+            poll_spec = plan_relay_polls(bot, use, time.time())
+        finally:
+            save(USE, use)
+
+    fetched = fetch_relays(poll_spec)
+
+    with use_lock:
+        now = time.time()
+        bot, use = load(BOT), load(USE)
+        apply_collected(bot, use, fetched, now)
+        unsent = use.setdefault("unsent", [])
         unsent += week_news(use, bot)  # Before the split starts a new week.
-        split(readings, use)
+        quotas = use.get("quotas")
+        fresh = ([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)]
+                 if isinstance(quotas, dict) else readings)
+        split(fresh, use)
         unsent += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
         watch_counters(use, bot)
-        deliver(bot, use)
-        ask_release(use, bot)
-        pause_people(use, bot["people"], bot.get("pausing", True), bot=bot)
-        offer_release(use, bot)
+        second_batch = list(unsent)
+        ask_job = plan_ask_release(use, bot)
+        pause_jobs = plan_pauses(use, bot["people"], bot.get("pausing", True), bot=bot)
+        offer_job = plan_offer_release(use, bot)
         save(USE, use)
         # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
         write_usage_file(bot, use)
+
+    sent2 = deliver_batch(bot, second_batch)
+    asked_new = send_ask_release(bot, ask_job)
+    sent_pauses = send_pauses(pause_jobs)
+    offered_new = send_offer_release(offer_job)
+
+    if sent2 or asked_new or sent_pauses or offered_new:
+        with use_lock:
+            use = load(USE)
+            drop_sent(use, sent2)
+            if asked_new:
+                use["asked"] = asked_new
+            apply_pauses(use, sent_pauses)
+            if offered_new:
+                use["offered"] = offered_new
+            save(USE, use)
 
 
 def usage_file(bot):
@@ -345,11 +425,16 @@ def write_usage_file(bot, use=None):
     )
 
 
-def deliver(bot, use):
-    save(USE, use)
-    if use["unsent"]:
-        use["unsent"][:] = [message for message in use["unsent"] if not send(bot, *message)][-100:]
-        save(USE, use)
+def deliver_batch(bot, messages):
+    return [message for message in messages if send(bot, *message)]
+
+
+def drop_sent(use, sent):
+    unsent = use.setdefault("unsent", [])
+    for message in sent:
+        if message in unsent:
+            unsent.remove(message)
+    del unsent[:-100]
 
 
 def parts_of(text):
@@ -428,6 +513,18 @@ def relay_poll(base_url, topics, since, token="", wait=30):
         return [json.loads(line) for line in response if line.strip()]
 
 
+def relay_targets(bot, use, code=None):
+    """Active relay plus old relay during migration when still needed."""
+    base_url, token = active_relay(bot)
+    targets = [(base_url, token)]
+    move = use.get("move")
+    if move and move["from"] != base_url:
+        need_old = (code in move.get("codes", ())) if code else bool(move.get("codes") or move.get("final_read"))
+        if need_old:
+            targets.append((move["from"], ""))
+    return targets
+
+
 def sync_relay_move(bot, use, base_url, now):
     """Starts a direct per-computer move when the bot switches to a new relay URL."""
     prev_url = use.get("relay")
@@ -469,8 +566,7 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
                 if value is not None and not isinstance(value, str):
                     raise ValueError(f"invalid {field}")
             raw_version = report.get("version")
-            if raw_version is not None and (isinstance(raw_version, bool) or not isinstance(raw_version, (int, float))
-                                            or not math.isfinite(raw_version) or raw_version < 0 or raw_version > 10 ** 12):
+            if raw_version is not None and not finite(raw_version, 0, 10 ** 12):
                 raise ValueError("invalid version")
             rows = []
             for entry in report["use"]:
@@ -479,14 +575,12 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
                 minutes_ago, raw_model, *numbers = entry
                 if not isinstance(raw_model, str) or len(numbers) < 4:
                     raise ValueError("invalid usage row")
-                if isinstance(minutes_ago, bool) or not isinstance(minutes_ago, (int, float)) or not math.isfinite(minutes_ago):
+                if not finite(minutes_ago, -10 ** 7, 10 ** 7):
                     raise ValueError("invalid minutes_ago")
                 ago = float(minutes_ago)
-                if abs(ago) > 10 ** 7:
-                    raise ValueError("invalid minutes_ago")
                 parsed = []
                 for number in numbers[:4]:
-                    if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number):
+                    if not finite(number):
                         raise ValueError("invalid token count")
                     parsed.append(min(10 ** 9, max(0, int(number))))
                 model = model_name(raw_model)
@@ -495,10 +589,11 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
             person = record(use, message["topic"])
             note_computer(person, report, message["time"], moved=moved)
             person["counter"] = True
+            seen_ids = {req[4] for req in person["requests"] if len(req) > 4 and req[4]}
             for ago, model, count, new, cached, output, known in rows:
                 if not (count or new or cached or output):
                     continue
-                if known and any(len(request) > 4 and request[4] == known for request in person["requests"]):
+                if known and known in seen_ids:
                     continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
                 quota = quota_of(model)
@@ -508,6 +603,8 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
                     continue  # Never allow pre-reset work from a previous cycle into the current cycle.
                 counts = [count, new, cached, output]
                 person["requests"].append([when, quota, model, size, known, counts])
+                if known:
+                    seen_ids.add(known)
                 ended = saved and seconds(saved["reset"]) <= now and when >= seconds(saved["reset"])
                 if not saved or (when >= saved["since"] and not ended):
                     add_tokens(person, quota, model, counts)
@@ -516,45 +613,75 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
     return last
 
 
-def collect(bot, use):
-    """Adds the use that the counters have reported since the last run.
-
-    Each person's code is also the name of their own topic on the relay.
-    """
-    now = time.time()
+def plan_relay_polls(bot, use, now):
+    """Updates move state and prepares relay poll cursors under use_lock without doing network I/O."""
     base_url, token = active_relay(bot)
     sync_relay_move(bot, use, base_url, now)
     if not bot["people"]:
-        return
-    last = use.get("last", {"time": bot["since"], "ids": []})
+        return None
+    main_since = use.get("last", {"time": bot["since"], "ids": []})["time"]
+    old_poll = None
+    move = use.get("move")
+    if move:
+        released = relay_line(bot) in cached_release().get("program", "")
+        codes = [c for c in move.get("codes", []) if c in bot["people"]]
+        for code in move_pending(use, bot, now, released):
+            if code not in codes:
+                codes.append(code)
+        final_read = [c for c in move.get("final_read", []) if c in bot["people"] and c not in codes]
+        move["codes"], move["final_read"] = codes, final_read
+        poll_codes = [*codes, *final_read]
+        if poll_codes:
+            old_since = move.get("last", {"time": bot["since"], "ids": []})["time"]
+            old_poll = (move["from"], poll_codes, old_since)
+    return {"main": (base_url, list(bot["people"]), main_since, token), "old": old_poll}
+
+
+def fetch_relays(spec):
+    """Fetches counter reports from the active (and migrating) relay outside use_lock."""
+    if not spec:
+        return None
+    base_url, topics, since, token = spec["main"]
+    out = {"main_ok": False, "main_msgs": [], "old_polled": bool(spec["old"]), "old_ok": True, "old_msgs": []}
     try:
-        messages = relay_poll(base_url, list(bot["people"]), last["time"], token=token)
+        out["main_msgs"] = relay_poll(base_url, topics, since, token=token)
+        out["main_ok"] = True
+    except OFFLINE:
+        pass
+    if spec["old"]:
+        old_url, poll_codes, old_since = spec["old"]
+        try:
+            out["old_msgs"] = relay_poll(old_url, poll_codes, old_since)
+        except OFFLINE:
+            out["old_ok"] = False
+    return out
+
+
+def apply_collected(bot, use, fetched, now):
+    """Applies fetched counter reports to use under use_lock."""
+    if not fetched or not bot["people"]:
+        return
+    if fetched["main_ok"]:
         if now - use.get("heard", now) > DAY / 2:
             use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
         use["heard"] = now
-        use["last"] = ingest_messages(messages, last, bot, use, now, moved=True)
-    except OFFLINE:
-        pass  # The next run gets them.
+        last = use.get("last", {"time": bot["since"], "ids": []})
+        use["last"] = ingest_messages(fetched["main_msgs"], last, bot, use, now, moved=True)
 
     move = use.get("move")
     if not move:
         return
-    released = relay_line(bot) in load(RELEASE).get("program", "")
+    released = relay_line(bot) in cached_release().get("program", "")
     codes = [c for c in move.get("codes", []) if c in bot["people"]]
     for code in move_pending(use, bot, now, released):
         if code not in codes:
             codes.append(code)
     final_read = [c for c in move.get("final_read", []) if c in bot["people"] and c not in codes]
-    poll_codes = [*codes, *final_read]
-    old_ok = True
-    if poll_codes:
+    if fetched["old_polled"] and fetched["old_ok"]:
         old_last = move.get("last", {"time": bot["since"], "ids": []})
-        try:
-            old_msgs = relay_poll(move["from"], poll_codes, old_last["time"])
-            move["last"] = ingest_messages(old_msgs, old_last, bot, use, now, moved=False)
-        except OFFLINE:
-            old_ok = False
-    if old_ok:
+        move["last"] = ingest_messages(fetched["old_msgs"], old_last, bot, use, now, moved=False)
+        final_read = []
+    elif not fetched["old_polled"]:
         final_read = []
     still_old = set(move_pending(use, bot, now, released))
     for code in list(codes):
@@ -600,10 +727,7 @@ def note_computer(person, report, when, moved=False):
     raw_system = report.get("system")
     system = raw_system if isinstance(raw_system, str) and raw_system in ("Mac", "Windows", "Linux") else "computer"
     raw_version = report.get("version")
-    version = (int(raw_version)
-               if not isinstance(raw_version, bool)
-               and (isinstance(raw_version, int) or isinstance(raw_version, float) and math.isfinite(raw_version))
-               and 0 <= raw_version <= 10 ** 12 else 0)
+    version = int(raw_version) if finite(raw_version, 0, 10 ** 12) else 0
     computers = person.setdefault("computers", {})
     before = computers.get(name, {})
     computers[name] = {
@@ -739,14 +863,12 @@ def split(readings, use):
             full_gift = left >= 0.995 and (quota["low"] < 0.98 or fin > 0.005)
             partial_gift = (left > quota["low"] + RESET_GIFT_JUMP
                             and (left - quota["low"]) > unfin + 0.005)
+            was_empty = quota["left"] <= 0
 
             if (sched_due or early_shift) and refreshed:
                 reason = "scheduled_reset" if sched_due else "early_reset"
-                since = int(min(old_reset, at)) if sched_due else int(min(quota["at"], at))
-                quota = reset_quota(
-                    use, name, 1.0, left, reset, since, reason,
-                    back=quota["left"] <= 0, at=since,
-                )
+                since = int(min(old_reset, at)) if sched_due else int(min(max(quota["at"], at - WIDE_GAP), at))
+                quota = reset_quota(use, name, 1.0, left, reset, since, reason, back=was_empty, at=since)
             elif (sched_due or early_shift) and not refreshed:
                 # Hold old reset_time up to RESET_RACE_GRACE in case remaining_fraction refreshes next.
                 # Boundary rotations cut over as scheduled_reset; mid-week postponements adopt reset without wiping.
@@ -756,10 +878,7 @@ def split(readings, use):
                     pending = quota.pop("pending_reset", [])
                     was_due = pending[2] if len(pending) > 2 else sched_due
                     if was_due:
-                        quota = reset_quota(
-                            use, name, left, left, reset, int(at), "scheduled_reset",
-                            back=quota["left"] <= 0, at=at,
-                        )
+                        quota = reset_quota(use, name, left, left, reset, int(at), "scheduled_reset", back=was_empty, at=at)
                     else:
                         quota.pop("reported", None)
                         append_audit(quota, {
@@ -776,10 +895,7 @@ def split(readings, use):
             elif full_gift or partial_gift:
                 already_full = quota["left"] >= 0.995 and (quota["low"] < 0.98 or fin > 0.005)
                 reason = "auto_heal" if (full_gift and already_full) else ("gift_full_reset" if full_gift else "gift_partial_reset")
-                quota = reset_quota(
-                    use, name, left, left, reset, int(at), reason,
-                    back=quota["left"] <= 0, at=at,
-                )
+                quota = reset_quota(use, name, left, left, reset, int(at), reason, back=was_empty, at=at)
             else:
                 quota.pop("pending_reset", None)
 
@@ -812,10 +928,7 @@ def split(readings, use):
         corrupt_full = quota["left"] >= 0.995 and (quota["low"] < 0.98 or locked_used > 0.005)
         corrupt_excess = locked_used > actual + 0.05 and quota["left"] > quota["low"] + 0.02
         if corrupt_full or corrupt_excess:
-            reset_quota(
-                use, name, quota["left"], quota["left"], quota["reset"], int(now),
-                "auto_heal", back=False, at=quota["at"],
-            )
+            reset_quota(use, name, quota["left"], quota["left"], quota["reset"], int(now), "auto_heal", at=quota["at"])
 
     active_ids = {request[4] for person in people.values() for request in person["requests"]}
     for name, quota in quotas.items():
@@ -997,7 +1110,7 @@ def counter_news(use, bot):
 
 def counter_lines(use, code, name, times=True):
     """How someone's counters are, for each computer. With the name, so that the agent never takes them for another person's."""
-    lines, newest = [], load(RELEASE).get("version", 0)
+    lines, newest = [], cached_release().get("version", 0)
     for computer in computers_of(use, code):
         line = f"{name}'s counter ({computer['system']}): "
         if computer["state"] == "ok":
@@ -1060,10 +1173,13 @@ def token_lines(use, code, *names):
             for name in names or tokens for model, (count, new, cached, output) in tokens.get(name, {}).items()]
 
 
-def pause_people(use, people, pausing, bot=None):
-    """Tells the counters of people who have used all their Pros to pause Antigravity until the reset."""
-    base_url, token = active_relay(bot)
-    move = use.get("move")
+pause_send_lock = threading.Lock()
+
+
+def plan_pauses(use, people, pausing, bot=None):
+    """Computes which pause payloads need to be posted to the relay without doing network I/O."""
+    now = time.time()
+    jobs = []
     for code, person in people.items():
         known = record(use, code)
         pause = {"gemini" if name == "Gemini" else "other": {
@@ -1071,16 +1187,36 @@ def pause_people(use, people, pausing, bot=None):
             "text": f"You have used all {pros(person['pros'])} of your share of the family plan for {name}. It is paused "
                     f"for you until {local_time(quota['reset'])}. Ask the owner of the plan if you need more.",
         } for name, quota, _, percent in shares(use, code, person) if percent >= 100 and pausing}
-        last, at = known.get("pause", [{}, 0])
-        if known["counter"] and (pause != last or pause and time.time() - at > AGAIN):
+        prev = known.get("pause", [{}, 0])
+        last, at = prev
+        if known["counter"] and (pause != last or pause and now - at > AGAIN):
+            jobs.append((code, pause, list(prev), relay_targets(bot, use, code=code)))
+    return jobs
+
+
+def send_pauses(jobs, wait=30):
+    if not jobs:
+        return []
+    sent = []
+    with pause_send_lock:
+        for code, pause, prev, targets in jobs:
             payload = json.dumps(pause)
             try:
-                relay_post(base_url, f"{code}-pause", payload, token=token)
-                if move and code in move.get("codes", ()) and move["from"] != base_url:
-                    relay_post(move["from"], f"{code}-pause", payload)
-                known["pause"] = [pause, time.time()]
+                for target_url, target_tok in targets:
+                    relay_post(target_url, f"{code}-pause", payload, token=target_tok, wait=wait)
+                sent.append((code, pause, prev, time.time()))
             except OFFLINE:
                 pass  # The next run tries again.
+    return sent
+
+
+def apply_pauses(use, sent):
+    for code, pause, prev, when in sent:
+        known = record(use, code)
+        if known.get("pause", [{}, 0]) == prev:
+            known["pause"] = [pause, when]
+        else:
+            known["pause"] = [None, 0]  # Concurrent /reset raced; force next check() to re-post true state.
 
 
 def shares(use, code, person):
@@ -1168,7 +1304,7 @@ def relay_line(bot):
 
 def counter_program(bot):
     """The counter source on disk with the family's own relay (if configured) baked in before signing."""
-    program = COUNTER.read_text(encoding="utf-8")
+    program = cached_text(COUNTER)
     marker, line = "const RELAY = null;", relay_line(bot)
     if line == marker:
         return program
@@ -1177,28 +1313,35 @@ def counter_program(bot):
     return program.replace(marker, line, 1)
 
 
-def ask_release(use, bot):
-    """Asks the owner once for each new version of the counter on this computer. Nothing goes out before the answer."""
+def plan_ask_release(use, bot):
+    """Prepares the owner's release prompt without doing network I/O under use_lock."""
     new = digest(counter_program(bot))
-    if new in (use.get("asked"), digest(load(RELEASE)["program"])):
-        return
+    if new in (use.get("asked"), digest(cached_release().get("program", ""))):
+        return None
     names = [bot["people"][code]["name"] for code in by_hand(use, bot)]
-    text = "A new version of the counter is ready. Shall I send it to everyone? Their computers then take it by themselves within " \
-           "about an hour, and keep the old one if it doesn't work there."
+    text = ("A new version of the counter is ready. Shall I send it to everyone? Their computers then take it by themselves within "
+            "about an hour, and keep the old one if it doesn't work there.")
     if names:
         text += f"\n\n{', '.join(names)}: these have to set it up once more, so I send them the file with the steps."
+    return new, text
+
+
+def send_ask_release(bot, job):
+    if not job:
+        return None
+    new, text = job
     try:
         telegram(bot["token"], "sendMessage", chat_id=bot["owner"], text=text,
                  reply_markup={"inline_keyboard": [[{"text": "Yes, send it", "callback_data": f"release {new[:16]}"}]]})
-        use["asked"] = new
+        return new
     except OFFLINE:
-        pass  # The next run tries again.
+        return None
 
 
 def release(bot, asked):
     """After the owner's yes: signs exactly the version that they were asked about, so that the counters take it."""
-    program, before = counter_program(bot), load(RELEASE)
-    if digest(program)[:16] != asked or program == before["program"]:
+    program, before = counter_program(bot), cached_release()
+    if digest(program)[:16] != asked or program == before.get("program"):
         return "That version is out already, or there is a newer one."
     use = load(USE)
     known_max = max((c["version"] for code in use.get("people", {}) for c in computers_of(use, code)), default=0)
@@ -1217,31 +1360,36 @@ def release(bot, asked):
         f"\n\nI sent the file with the steps to {', '.join(sent)}." if sent else "")
 
 
-def offer_release(use, bot):
-    """Puts the released counter on the relay, until every counter that can update itself has it."""
-    new = load(RELEASE)
+def plan_offer_release(use, bot):
+    """Prepares signed counter update chunks to post on the relay outside use_lock."""
+    new = cached_release()
     if not new.get("version") or "signature" not in new:
-        return
-    base_url, token = active_relay(bot)
+        return None
     move = use.get("move")
     version, at = use.get("offered", [0, 0])
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
     released = relay_line(bot) in new.get("program", "")
     moving = bool(move and released and (move.get("codes") or move.get("final_read")))
-    if (behind or moving) and (version != new["version"] or time.time() - at > AGAIN):
-        packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
-        pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
-        targets = [(base_url, token)]
-        if moving and move["from"] != base_url:
-            targets.append((move["from"], ""))
-        try:
-            for target_url, target_tok in targets:
-                for part, data in enumerate(pieces):
-                    piece = {"version": new["version"], "part": part, "of": len(pieces), "data": data}
-                    relay_post(target_url, bot["updates"], json.dumps(piece), token=target_tok)
-            use["offered"] = [new["version"], time.time()]
-        except OFFLINE:
-            pass  # The next run tries again.
+    if not ((behind or moving) and (version != new["version"] or time.time() - at > AGAIN)):
+        return None
+    packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
+    pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
+    targets = relay_targets(bot, use) if moving else [active_relay(bot)]
+    return new["version"], bot["updates"], pieces, targets
+
+
+def send_offer_release(job):
+    if not job:
+        return None
+    rel_version, topic, pieces, targets = job
+    try:
+        for target_url, target_tok in targets:
+            for part, data in enumerate(pieces):
+                piece = {"version": rel_version, "part": part, "of": len(pieces), "data": data}
+                relay_post(target_url, topic, json.dumps(piece), token=target_tok)
+        return [rel_version, time.time()]
+    except OFFLINE:
+        return None
 
 
 def openssl(*command, text=""):
@@ -1773,10 +1921,16 @@ def manual_reset(bot, target=""):
             reset_names.append(name)
         if not reset_names:
             return "No quota readings yet. Try again in a few minutes."
-        pause_people(use, bot["people"], bot.get("pausing", True), bot=bot)
+        pause_jobs = plan_pauses(use, bot["people"], bot.get("pausing", True), bot=bot)
         save(USE, use)
         write_usage_file(bot, use)
         summary = "\n\n".join(who_used_what(use, bot["people"]))
+    sent_pauses = send_pauses(pause_jobs, wait=5)
+    if sent_pauses:
+        with use_lock:
+            use = load(USE)
+            apply_pauses(use, sent_pauses)
+            save(USE, use)
     return f"Reset {', '.join(reset_names)} to the current quota.\n\n{summary}"
 
 
@@ -1904,7 +2058,7 @@ def overview(bot, links=True, use=None):
 
 def own_counter(bot, code):
     """The counter with this person's own code in it. The owner tries a new version first."""
-    released = load(RELEASE)
+    released = cached_release()
     is_owner = bot["people"][code]["chat"] == bot["owner"]
     version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
     program = counter_program(bot) if is_owner else released["program"]
@@ -1975,9 +2129,7 @@ def prune_context(entries, now):
 
 def message_time(message, now):
     raw = message.get("date")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
-        return min(float(raw), now)
-    return now
+    return min(float(raw), now) if finite(raw) else now
 
 
 def record_group_context(chat_id, message, text, forwarded=False):

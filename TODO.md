@@ -12,7 +12,8 @@ Split one shared Google Antigravity plan among family members using a dedicated 
 - [x] **Group chat @mention gating with context buffer (PR #4 — `cc3374a`, `380b6c5`)**: Required `@mention` for group replies while quietly buffering recent group context so replies stay relevant without spamming the chat.
 - [x] **Quota reset rewrite, immutable drop locking & dual-source counter (PR #5)**: Unified weekly/early/gift/postponed/manual reset handling, permanently locked drops and Unknowns after 1 hour, and added SQLite `gen_metadata` protobuf + `transcript_full.jsonl` dual-source counting with legacy upgrade protection.
 - [x] **Self-hosted authenticated relay & zero-touch migration (`relay/`, PR #6)**: Added an `ntfy`-compatible Python relay for Cloud Run + Firestore with `CLAIM_SECRET`-protected single-claim auth, 12-hour TTL, `since=latest` pause reads, 2000/day per-computer send cap, and automatic signed counter migration from `ntfy.sh` (including counters installed mid-move).
-- [x] **Unit & integration test suites (`test/test_family_limit.py`, `test/test_relay.py`)**: Automated tests covering quota splitting, resets, counter dual-source parsing, self-hosted relay auth/retention, and live relay migration.
+- [x] **Lock-free network I/O, incremental transcript counter & cleanup (PR #7)**: Moved Telegram/relay HTTP calls outside `use_lock` in `check()` and `/reset`, switched `family-counter.js` to incremental byte-range transcript reads with cached paths, deduplicated helpers, and added stat-cached release reads.
+- [x] **Unit & integration test suites (`test/test_family_limit.py`, `test/test_relay.py`, `test/run_parallel.py`)**: Automated sequential and parallel test suites covering quota splitting, resets, counter dual-source parsing, self-hosted relay auth/retention, concurrency, and live relay migration.
 
 ## To Do
 

@@ -93,6 +93,13 @@ class Internet(BaseHTTPRequestHandler):
 
 
 class FamilyLimitTest(unittest.TestCase):
+    _shared_key: bytes = b""
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls._shared_key:
+            cls._shared_key = subprocess.check_output(["openssl", "genrsa", "3072"], stderr=subprocess.DEVNULL)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -167,12 +174,17 @@ class FamilyLimitTest(unittest.TestCase):
         while len(self.web.sent) < count and time.time() < end:
             time.sleep(0.02)
         if not count:
-            time.sleep(0.3)
+            time.sleep(0.15)
         sent, self.web.sent = self.web.sent, []
         self.assertEqual(len(sent), count, sent)
         return [(chat, re.sub(r"(resets|until) \w{3} \d+ \w{3}, \d+:\d\d [AP]M", r"\1 DATE", text)) for chat, text in sent]
 
     def start_bot(self):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        key_file = self.folder / "update-key.pem"
+        if not key_file.exists():
+            key_file.touch(mode=0o600)
+            key_file.write_bytes(self._shared_key)
         self.assertIn("The family bot is running", self.setup_bot("7:new").stdout)
         service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"], env=self.env(),
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -1106,8 +1118,16 @@ class FamilyLimitTest(unittest.TestCase):
             return [row for report in self.reports() for row in report["use"]]
         end = time.time() + 10
         while sum(row[2] for row in rows()) < requests and time.time() < end:
-            time.sleep(0.05)
-        time.sleep(0.5)
+            time.sleep(0.02)
+        fc = getattr(self, "sam", self.home) / ".family-counter"
+        settle_end = time.time() + 5
+        while time.time() < settle_end:
+            locked = (fc / "send.lock").exists()
+            queued = (fc / "waiting.txt").exists() and (fc / "waiting.txt").stat().st_size > 0
+            if not locked and not queued:
+                break
+            time.sleep(0.02)
+        time.sleep(0.05)
         self.assertTrue(all(0 <= row[0] <= 1 for row in rows()), rows())
         self.assertEqual(len({row[6] for row in rows()}), len(rows()), "each row has its own number")
         return sorted(row[1:6] for row in rows())
@@ -3422,8 +3442,81 @@ class FamilyLimitTest(unittest.TestCase):
         done_use = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
         self.assertNotIn("move", done_use)
 
+    def test_check_releases_use_lock_during_network_io(self):
+        self.start_bot()
+        self.add("Sam", 2, 1)
+        sam_code = self.code(1)
+        self.later(10)
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "locktest"])
+        self.settle(0.90, 1.0)
+        self.later(4000)
+        self.check(times=1)
+        self.assertEqual(list(self.pause(1)), ["gemini"])
+
+        script = """
+import json, threading, family_limit as fl
+# 1. Verify use_lock is free while check() is blocked in relay_poll, and concurrent /reset is not overwritten.
+in_poll, resume_poll = threading.Event(), threading.Event()
+orig_poll = fl.relay_poll
+def slow_poll(*args, **kwargs):
+    in_poll.set()
+    assert resume_poll.wait(5), "timed out waiting to resume poll"
+    return orig_poll(*args, **kwargs)
+fl.relay_poll = slow_poll
+t = threading.Thread(target=fl.check)
+t.start()
+assert in_poll.wait(5), "check() never reached relay_poll"
+acquired = fl.use_lock.acquire(timeout=0.2)
+assert acquired, "use_lock was still held during relay_poll!"
+fl.use_lock.release()
+reply = fl.manual_reset(fl.load(fl.BOT), "gemini")
+assert "Reset Gemini" in reply, reply
+resume_poll.set()
+t.join(5)
+assert not t.is_alive()
+fl.relay_poll = orig_poll
+
+# 2. Verify out-of-order stale send_pauses racing with /reset invalidates known['pause'] and heals to {}.
+with fl.use_lock:
+    u = fl.load(fl.USE)
+    u["people"][next(iter(u["people"]))]["used"]["Gemini"] = 0.15
+    u["people"][next(iter(u["people"]))]["pause"] = [{}, 0]
+    u["quotas"]["Gemini"]["final"]["used"][next(iter(u["people"]))] = 0.15
+    fl.save(fl.USE, u)
+
+in_pause, resume_pause = threading.Event(), threading.Event()
+orig_send_pauses = fl.send_pauses
+first_call = [True]
+def slow_send_pauses(jobs, wait=30):
+    if jobs and first_call[0]:
+        first_call[0] = False
+        in_pause.set()
+        assert resume_pause.wait(5)
+    return orig_send_pauses(jobs, wait=wait)
+fl.send_pauses = slow_send_pauses
+t2 = threading.Thread(target=fl.check)
+t2.start()
+assert in_pause.wait(5), "check() never reached send_pauses"
+# /reset runs and posts {} FIRST while check()'s stale pause job is suspended!
+assert "Reset Gemini" in fl.manual_reset(fl.load(fl.BOT), "gemini")
+# Now check() resumes and posts its stale pause AFTER /reset's {}, triggering CAS invalidation!
+resume_pause.set()
+t2.join(5)
+assert not t2.is_alive()
+fl.send_pauses = orig_send_pauses
+# Next check() sees invalidated [None, 0] != {} and immediately re-posts {}!
+fl.check()
+print("LOCK_OK")
+"""
+        res = self.run_python("-c", script)
+        self.assertIn("LOCK_OK", res.stdout, res.stderr)
+        after = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(after["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+        self.assertEqual(self.pause(1), {}, "stale pause clobber self-healed to unpaused {}")
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
