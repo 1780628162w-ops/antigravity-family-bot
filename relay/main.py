@@ -2,7 +2,7 @@
 
 Endpoints:
 - GET  /_health                              -> "ok\\n" (unauthenticated)
-- POST /_claim   {"token": "..."}            -> claims an unclaimed relay, or rotates with Authorization: Bearer <old>
+- POST /_claim   {"token": "...", "claim": "..."} -> claims an unclaimed relay once (409 thereafter)
 - POST /{topic}  <raw message <= 4096 bytes> -> stores message for 12h (requires Authorization: Bearer <token>)
 - GET  /{t1,t2,...}/json?poll=1&since=...    -> NDJSON messages (since: unix seconds | Nh | latest | all)
 
@@ -36,21 +36,17 @@ MAX_TOPICS = 30
 MIN_TOKEN_LEN = 8
 MAX_TOKEN_LEN = 256
 TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-HOURS_RE = re.compile(r"^(\d+)h$")
-SECONDS_RE = re.compile(r"^\d+$")
+HOURS_RE = re.compile(r"^(\d{1,5})h$")
+SECONDS_RE = re.compile(r"^\d{1,12}$")
+RESERVED_TOPICS = {"_health", "_claim"}
 
 
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-RESERVED_TOPICS = {"_health", "_claim", "_cleanup"}
-
-
 def valid_topic(topic: str) -> bool:
-    if not topic or topic in RESERVED_TOPICS or (topic.startswith("_") and len(topic) < 16):
-        return False
-    return bool(TOPIC_RE.fullmatch(topic))
+    return bool(topic and topic not in RESERVED_TOPICS and TOPIC_RE.fullmatch(topic))
 
 
 def valid_token(token: object) -> bool:
@@ -68,11 +64,11 @@ def extract_bearer(headers) -> str | None:
     if len(raw) <= 7 or raw[:7].lower() != "bearer ":
         return None
     token = raw[7:].strip()
-    return token or None
+    return token if valid_token(token) else None
 
 
 class MemoryStore:
-    """Thread-safe in-memory store with 12-hour retention for local development and tests."""
+    """Thread-safe in-memory relay store with strict 12-hour retention."""
 
     def __init__(self, clock=time.time, retention: int = RETENTION_SECONDS):
         self._clock = clock
@@ -82,17 +78,12 @@ class MemoryStore:
         self._last_ns = 0
         self._topics: dict[str, list[dict]] = {}
 
-    def claim(self, new_hash: str, old_hash: str | None = None) -> str:
+    def claim(self, new_hash: str) -> str:
         with self._lock:
-            if self._token_hash is None:
-                self._token_hash = new_hash
-                return "claimed"
-            if not old_hash:
+            if self._token_hash is not None:
                 return "already_claimed"
-            if not hmac.compare_digest(self._token_hash, old_hash):
-                return "unauthorized"
             self._token_hash = new_hash
-            return "rotated"
+            return "claimed"
 
     def verify_token(self, token_hash: str | None) -> str:
         with self._lock:
@@ -102,68 +93,83 @@ class MemoryStore:
                 return "unauthorized"
             return "ok"
 
+    def _next_ns(self, now_sec: float) -> int:
+        candidate = int(now_sec * 1_000_000_000)
+        if candidate <= self._last_ns:
+            candidate = self._last_ns + 1
+        self._last_ns = candidate
+        return candidate
+
+    def _prune_locked(self, cutoff_ns: int):
+        for topic in list(self._topics):
+            kept = [m for m in self._topics[topic] if m["time_ns"] >= cutoff_ns]
+            if kept:
+                self._topics[topic] = kept
+            else:
+                del self._topics[topic]
+
     def publish(self, topic: str, message: str) -> dict:
+        now = self._clock()
         with self._lock:
-            now_ns = max(int(self._clock() * 1_000_000_000), self._last_ns + 1)
-            self._last_ns = now_ns
-            now_sec = now_ns // 1_000_000_000
-            floor_ns = (now_sec - self._retention) * 1_000_000_000
-            bucket = [m for m in self._topics.get(topic, ()) if m["time_ns"] >= floor_ns]
-            msg_id = secrets.token_hex(6)
+            t_ns = self._next_ns(now)
+            t_sec = int(now)
+            msg_id = f"{t_ns:020d}_{secrets.token_hex(6)}"
+            cutoff_ns = int((now - self._retention) * 1_000_000_000)
+            self._prune_locked(cutoff_ns)
             record = {
                 "id": msg_id,
-                "time": now_sec,
-                "time_ns": now_ns,
+                "time": t_sec,
+                "time_ns": t_ns,
                 "topic": topic,
                 "message": message,
             }
-            bucket.append(record)
-            self._topics[topic] = bucket
+            self._topics.setdefault(topic, []).append(record)
             return {
                 "id": msg_id,
-                "time": now_sec,
+                "time": t_sec,
                 "event": "message",
                 "topic": topic,
                 "message": message,
             }
 
-    def poll(self, topics: list[str], mode: str, since_sec: int = 0) -> list[dict]:
+    def poll(self, topics: list[str], mode: str, since_sec: int) -> list[dict]:
+        now = self._clock()
+        retention_ns = int((now - self._retention) * 1_000_000_000)
         with self._lock:
-            now_sec = int(self._clock())
-            floor_sec = now_sec - self._retention
-            floor_ns = floor_sec * 1_000_000_000
+            self._prune_locked(retention_ns)
             found: list[tuple[int, dict]] = []
-            for topic in topics:
-                live = [m for m in self._topics.get(topic, ()) if m["time_ns"] >= floor_ns]
-                if topic in self._topics:
-                    self._topics[topic] = live
-                if not live:
-                    continue
-                if mode == "latest":
-                     chosen = [live[-1]]
-                else:
-                    min_ns = max(since_sec, floor_sec) * 1_000_000_000
-                    chosen = [m for m in live if m["time_ns"] >= min_ns]
-                for m in chosen:
-                    found.append((
-                        m["time_ns"],
-                        {
-                            "id": m["id"],
-                            "time": m["time"],
-                            "event": "message",
-                            "topic": m["topic"],
-                            "message": m["message"],
-                        },
-                    ))
+            if mode == "latest":
+                for topic in topics:
+                    bucket = self._topics.get(topic)
+                    if bucket:
+                        m = bucket[-1]
+                        found.append((
+                            m["time_ns"],
+                            {
+                                "id": m["id"],
+                                "time": m["time"],
+                                "event": "message",
+                                "topic": m["topic"],
+                                "message": m["message"],
+                            },
+                        ))
+            else:
+                cutoff_ns = max(retention_ns, since_sec * 1_000_000_000)
+                for topic in topics:
+                    for m in self._topics.get(topic, ()):
+                        if m["time_ns"] >= cutoff_ns:
+                            found.append((
+                                m["time_ns"],
+                                {
+                                    "id": m["id"],
+                                    "time": m["time"],
+                                    "event": "message",
+                                    "topic": m["topic"],
+                                    "message": m["message"],
+                                },
+                            ))
             found.sort(key=lambda pair: pair[0])
             return [item for _, item in found]
-
-    def cleanup_prefix(self) -> int:
-        with self._lock:
-            removed = sum(len(v) for v in self._topics.values()) + (1 if self._token_hash else 0)
-            self._topics.clear()
-            self._token_hash = None
-            return removed
 
 
 class FirestoreStore:
@@ -209,7 +215,7 @@ class FirestoreStore:
             return saved
         return None
 
-    def claim(self, new_hash: str, old_hash: str | None = None) -> str:
+    def claim(self, new_hash: str) -> str:
         firestore = self._firestore
         cfg_ref = self._config_ref()
         now_sec = int(self._clock())
@@ -218,19 +224,13 @@ class FirestoreStore:
         @firestore.transactional
         def _run(transaction):
             snap = cfg_ref.get(transaction=transaction)
-            if not snap.exists:
-                transaction.set(cfg_ref, {"token_sha256": new_hash, "claimed_at": now_sec})
-                return "claimed"
-            saved = (snap.to_dict() or {}).get("token_sha256", "")
-            if not old_hash:
+            if snap.exists:
                 return "already_claimed"
-            if not saved or not hmac.compare_digest(saved, old_hash):
-                return "unauthorized"
-            transaction.update(cfg_ref, {"token_sha256": new_hash, "rotated_at": now_sec})
-            return "rotated"
+            transaction.set(cfg_ref, {"token_sha256": new_hash, "claimed_at": now_sec})
+            return "claimed"
 
         result = _run(tx)
-        if result in ("claimed", "rotated"):
+        if result == "claimed":
             with self._lock:
                 self._cached_hash = new_hash
                 self._cached_at = time.monotonic()
@@ -240,69 +240,79 @@ class FirestoreStore:
         now_mono = time.monotonic()
         with self._lock:
             cached = self._cached_hash
-            age = now_mono - self._cached_at
-        if cached is None or age > 60.0:
-            saved = self._fetch_hash()
-        else:
-            saved = cached
+            fresh = cached is not None and (now_mono - self._cached_at) < 30.0
+        saved = cached if fresh else self._fetch_hash()
         if saved is None:
             return "unclaimed"
-        if token_hash and hmac.compare_digest(saved, token_hash):
+        if not token_hash:
+            return "unauthorized"
+        if hmac.compare_digest(saved, token_hash):
             return "ok"
-        # Refresh once if cached hash might precede a recent rotation.
-        if cached is not None and age > 0.5:
-            saved = self._fetch_hash()
-            if saved is None:
+        if fresh:
+            refreshed = self._fetch_hash()
+            if refreshed is None:
                 return "unclaimed"
-            if token_hash and hmac.compare_digest(saved, token_hash):
+            if hmac.compare_digest(refreshed, token_hash):
                 return "ok"
         return "unauthorized"
 
-    def publish(self, topic: str, message: str) -> dict:
+    def _next_ns(self, now_sec: float) -> int:
         with self._lock:
-            now_ns = max(int(self._clock() * 1_000_000_000), self._last_ns + 1)
-            self._last_ns = now_ns
-        now_sec = now_ns // 1_000_000_000
-        msg_id = secrets.token_hex(6)
-        expire_at = datetime.datetime.fromtimestamp(now_sec + self._retention, tz=datetime.timezone.utc)
+            candidate = int(now_sec * 1_000_000_000)
+            if candidate <= self._last_ns:
+                candidate = self._last_ns + 1
+            self._last_ns = candidate
+            return candidate
+
+    def publish(self, topic: str, message: str) -> dict:
+        now = self._clock()
+        t_ns = self._next_ns(now)
+        t_sec = int(now)
+        msg_id = f"{t_ns:020d}_{secrets.token_hex(6)}"
+        expire_at = datetime.datetime.fromtimestamp(now + self._retention, tz=datetime.timezone.utc)
         doc = {
             "id": msg_id,
+            "time": t_sec,
+            "time_ns": t_ns,
             "topic": topic,
-            "time": now_sec,
-            "time_ns": now_ns,
             "message": message,
             "expire_at": expire_at,
         }
         self._messages_col(topic).document(msg_id).set(doc)
         return {
             "id": msg_id,
-            "time": now_sec,
+            "time": t_sec,
             "event": "message",
             "topic": topic,
             "message": message,
         }
 
-    def poll(self, topics: list[str], mode: str, since_sec: int = 0) -> list[dict]:
+    def poll(self, topics: list[str], mode: str, since_sec: int) -> list[dict]:
+        now = self._clock()
+        retention_ns = int((now - self._retention) * 1_000_000_000)
         FieldFilter = self._field_filter
-        firestore = self._firestore
-        now_sec = int(self._clock())
-        floor_sec = now_sec - self._retention
+        Query = self._firestore.Query
         found: list[tuple[int, dict]] = []
         for topic in topics:
             col = self._messages_col(topic)
             if mode == "latest":
-                min_ns = floor_sec * 1_000_000_000
-                query = (
-                    col.where(filter=FieldFilter("time_ns", ">=", min_ns))
-                    .order_by("time_ns", direction=firestore.Query.DESCENDING)
+                q = (
+                    col.where(filter=FieldFilter("time_ns", ">=", retention_ns))
+                    .order_by("time_ns", direction=Query.DESCENDING)
                     .limit(1)
                 )
             else:
-                min_ns = max(since_sec, floor_sec) * 1_000_000_000
-                query = col.where(filter=FieldFilter("time_ns", ">=", min_ns)).order_by("time_ns")
-            for snap in query.stream():
+                cutoff_ns = max(retention_ns, since_sec * 1_000_000_000)
+                q = (
+                    col.where(filter=FieldFilter("time_ns", ">=", cutoff_ns))
+                    .order_by("time_ns", direction=Query.ASCENDING)
+                    .limit(500)
+                )
+            for snap in q.stream():
                 data = snap.to_dict() or {}
                 t_ns = int(data.get("time_ns", 0))
+                if t_ns < retention_ns:
+                    continue
                 found.append((
                     t_ns,
                     {
@@ -315,26 +325,6 @@ class FirestoreStore:
                 ))
         found.sort(key=lambda pair: pair[0])
         return [item for _, item in found]
-
-    def cleanup_prefix(self) -> int:
-        if not self._prefix:
-            raise PermissionError("cleanup requires a non-empty prefix")
-        removed = 0
-        topics_col = self._client.collection(f"{self._prefix}topics")
-        for topic_doc in topics_col.list_documents():
-            for msg_doc in topic_doc.collection("messages").list_documents():
-                msg_doc.delete()
-                removed += 1
-            topic_doc.delete()
-            removed += 1
-        cfg = self._config_ref()
-        if cfg.get().exists:
-            cfg.delete()
-            removed += 1
-        with self._lock:
-            self._cached_hash = None
-            self._cached_at = 0.0
-        return removed
 
 
 class RelayHandler(BaseHTTPRequestHandler):
@@ -384,16 +374,6 @@ class RelayHandler(BaseHTTPRequestHandler):
         if parsed.path == "/_claim":
             return self._handle_claim()
 
-        if (
-            parsed.path == "/_cleanup"
-            and self.server.allow_cleanup
-            and (isinstance(self.server.store, MemoryStore) or getattr(self.server.store, "_prefix", ""))
-        ):
-            if not self._authorize():
-                return
-            removed = self.server.store.cleanup_prefix()
-            return self._json(200, {"ok": True, "removed": removed})
-
         if not self._authorize():
             return
 
@@ -425,15 +405,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict) or not valid_token(payload.get("token")):
             return self._json(400, {"error": "invalid_token"})
 
-        new_hash = sha256_hex(payload["token"])
-        old_token = extract_bearer(self.headers)
-        old_hash = sha256_hex(old_token) if old_token else None
-        status = self.server.store.claim(new_hash, old_hash)
-        if status in ("claimed", "rotated"):
-            return self._json(200, {"ok": True, "status": status})
-        if status == "already_claimed":
-            return self._json(409, {"error": "already_claimed"})
-        return self._json(401, {"error": "unauthorized"})
+        secret = self.server.claim_secret
+        given = payload.get("claim", "")
+        if secret and (not isinstance(given, str) or not hmac.compare_digest(given.encode("utf-8"), secret.encode("utf-8"))):
+            return self._json(401, {"error": "bad_claim_secret"})
+
+        if self.server.store.claim(sha256_hex(payload["token"])) == "claimed":
+            return self._json(200, {"ok": True, "status": "claimed"})
+        return self._json(409, {"error": "already_claimed"})
 
     def _authorize(self) -> bool:
         token = extract_bearer(self.headers)
@@ -461,7 +440,6 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid_length"})
             return None
         if length > MAX_BODY_BYTES:
-            # Drain at most a small buffer before closing so clients read the 413 cleanly.
             self.close_connection = True
             self._json(413, {"error": "payload_too_large"})
             return None
@@ -491,10 +469,10 @@ class RelayHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, store, allow_cleanup: bool = False):
+    def __init__(self, server_address, store, claim_secret: str = ""):
         super().__init__(server_address, RelayHandler)
         self.store = store
-        self.allow_cleanup = allow_cleanup
+        self.claim_secret = claim_secret
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -515,15 +493,20 @@ def build_default_store():
     return MemoryStore()
 
 
-def create_server(host: str = "127.0.0.1", port: int = 0, store=None, allow_cleanup: bool = False) -> RelayHTTPServer:
-    return RelayHTTPServer((host, port), store or build_default_store(), allow_cleanup=allow_cleanup)
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    store=None,
+    claim_secret: str | None = None,
+) -> RelayHTTPServer:
+    secret = os.environ.get("CLAIM_SECRET", "") if claim_secret is None else claim_secret
+    return RelayHTTPServer((host, port), store or build_default_store(), claim_secret=secret)
 
 
 def main():
     port = int(os.environ.get("PORT") or "8080")
     host = "0.0.0.0" if os.environ.get("K_SERVICE") else (os.environ.get("HOST") or "127.0.0.1")
-    allow_cleanup = os.environ.get("RELAY_ALLOW_CLEANUP") == "1"
-    server = create_server(host=host, port=port, allow_cleanup=allow_cleanup)
+    server = create_server(host=host, port=port)
     print(f"Relay listening on http://localhost:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

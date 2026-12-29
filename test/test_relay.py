@@ -149,18 +149,18 @@ class RelayTest(unittest.TestCase):
     def setUp(self):
         self.now = 1_770_000_000.0
         self.store = relay_main.MemoryStore(clock=lambda: self.now)
-        self.server = relay_main.create_server("127.0.0.1", 0, store=self.store, allow_cleanup=True)
+        self.server = relay_main.create_server("127.0.0.1", 0, store=self.store, claim_secret="")
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def req(self, path: str, method: str = "GET", body: bytes | None = None, token: str | None = None,
-            headers: dict | None = None) -> tuple[int, str]:
+            headers: dict | None = None, base: str | None = None) -> tuple[int, str]:
         hdrs = dict(headers or {})
         if token is not None:
             hdrs["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(f"{self.base}{path}", data=body, headers=hdrs, method=method)
+        req = urllib.request.Request(f"{base or self.base}{path}", data=body, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, resp.read().decode("utf-8")
@@ -176,7 +176,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.req("/_health"), (200, "ok\n"))
         self.assertEqual(self.req("/_health", token="wrong-token-123"), (200, "ok\n"))
 
-    def test_unclaimed_rejects_traffic_and_first_claim_plus_rotation(self):
+    def test_unclaimed_rejects_traffic_and_first_claim_cannot_be_rotated(self):
         # Before claiming, every read or write gets 403 regardless of Authorization header.
         self.assertEqual(self.req("/topic1/json?poll=1&since=all")[0], 403)
         self.assertEqual(self.req("/topic1/json?poll=1&since=all", token="some-token-123")[0], 403)
@@ -211,20 +211,32 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(losers, [409] * 9)
         tok1 = winners[0]
 
-        # Wrong old token on rotation gets 401; missing old token gets 409.
+        # Once claimed, any repeat /_claim is rejected with 409 — even with the active member Bearer token.
         tok2 = secrets.token_urlsafe(24)
         self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode())[0], 409)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token="wrong-old-token")[0], 401)
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token="wrong-old-token")[0], 409)
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token=tok1)[0], 409)
+        self.assertEqual(self.req("/topic1", "POST", b"still-valid", token=tok1)[0], 200)
+        self.assertEqual(self.req("/topic1/json?poll=1&since=all", token=tok2)[0], 401)
 
-        # Valid rotation with old Bearer token succeeds and immediately invalidates tok1.
-        self.assertEqual(self.req("/topic1", "POST", b"before-rotate", token=tok1)[0], 200)
-        code, body = self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token=tok1)
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["status"], "rotated")
-        self.assertEqual(self.req("/topic1/json?poll=1&since=all", token=tok1)[0], 401)
-        code, body = self.req("/topic1/json?poll=1&since=all", token=tok2)
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body.strip())["message"], "before-rotate")
+    def test_claim_secret_required(self):
+        srv = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret="deploy-secret-99")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        tok = secrets.token_urlsafe(24)
+        # Missing or wrong claim secret returns 401 and leaves the relay unclaimed (403 on data endpoints).
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok}).encode(), base=base)[0], 401)
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "wrong"}).encode(), base=base)[0], 401)
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": 123}).encode(), base=base)[0], 401)
+        self.assertEqual(self.req("/t1/json?poll=1&since=all", token=tok, base=base)[0], 403)
+
+        # Correct claim secret succeeds once; second attempt returns 409.
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "deploy-secret-99"}).encode(), base=base)[0], 200)
+        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "deploy-secret-99"}).encode(), base=base)[0], 409)
+        self.assertEqual(self.req("/t1", "POST", b"ok", token=tok, base=base)[0], 200)
 
     def test_publish_and_poll_multi_topic_ndjson_and_since_modes(self):
         tok = secrets.token_urlsafe(24)
@@ -297,18 +309,21 @@ class RelayTest(unittest.TestCase):
         tok = secrets.token_urlsafe(24)
         self.req("/_claim", "POST", json.dumps({"token": tok}).encode())
 
-        # Reserved / malformed topics.
-        for bad_path in ("/_secret", "/bad..dot", "/" + "a" * 65, "/bad$char"):
+        # Reserved / malformed topics and removed /_cleanup endpoint.
+        for bad_path in ("/_health", "/bad..dot", "/" + "a" * 65, "/bad$char"):
             self.assertEqual(self.req(bad_path, "POST", b"x", token=tok)[0], 400)
         self.assertEqual(self.req("/nested/path", "POST", b"x", token=tok)[0], 404)
 
         many = ",".join(f"t{i}" for i in range(31))
         self.assertEqual(self.req(f"/{many}/json?poll=1&since=all", token=tok)[0], 400)
-        self.assertEqual(self.req("/_secret/json?poll=1&since=all", token=tok)[0], 400)
+        self.assertEqual(self.req("/_health/json?poll=1&since=all", token=tok)[0], 400)
+        self.assertEqual(self.req("/_claim/json?poll=1&since=all", token=tok)[0], 400)
         self.assertEqual(self.req("/t1/json?poll=0&since=all", token=tok)[0], 400)
         self.assertEqual(self.req("/t1/json?poll=1&since=bogus", token=tok)[0], 400)
+        self.assertEqual(self.req("/t1/json?poll=1&since=1234567890123", token=tok)[0], 400)
+        self.assertEqual(self.req("/t1/json?poll=1&since=1000000h", token=tok)[0], 400)
 
-        # 4096 bytes accepted; 4097 bytes rejected with 413; 32-char base64url topic starting with '_' accepted.
+        # 4096 bytes accepted; 4097 bytes rejected with 413; base64url topic starting with '_' accepted.
         self.assertEqual(self.req("/t1", "POST", b"a" * 4096, token=tok)[0], 200)
         self.assertEqual(self.req("/t1", "POST", b"a" * 4097, token=tok)[0], 413)
         underscore_topic = "_" + "A" * 31
@@ -333,13 +348,10 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(fs_store.verify_token(h1), "unclaimed")
         self.assertEqual(fs_store.claim(h1), "claimed")
         self.assertEqual(fs_store.claim(h2), "already_claimed")
-        self.assertEqual(fs_store.claim(h2, relay_main.sha256_hex("wrong")), "unauthorized")
         self.assertEqual(fs_store.verify_token(h1), "ok")
-        self.assertEqual(fs_store.claim(h2, h1), "rotated")
-        self.assertEqual(fs_store.verify_token(h1), "unauthorized")
-        self.assertEqual(fs_store.verify_token(h2), "ok")
+        self.assertEqual(fs_store.verify_token(h2), "unauthorized")
 
-        m1 = fs_store.publish("sam", "first")
+        fs_store.publish("sam", "first")
         m2 = fs_store.publish("sam", "second")
         stored_doc = fs_store._client.docs[f"smoke_topics/sam/messages/{m2['id']}"]
         self.assertIsInstance(stored_doc["expire_at"], datetime.datetime)
@@ -347,13 +359,6 @@ class RelayTest(unittest.TestCase):
 
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], "time", 0)], ["first", "second"])
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], "latest", 0)], ["second"])
-        self.assertGreater(fs_store.cleanup_prefix(), 0)
-        self.assertEqual(fs_store.verify_token(h2), "unclaimed")
-
-        # Production store (empty prefix) refuses cleanup_prefix.
-        fs_store._prefix = ""
-        with self.assertRaises(PermissionError):
-            fs_store.cleanup_prefix()
 
 
 if __name__ == "__main__":

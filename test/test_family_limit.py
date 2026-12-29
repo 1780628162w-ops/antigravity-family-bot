@@ -3058,6 +3058,28 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("This relay is already claimed.", dup.stderr)
         self.assertFalse((other_home / ".hermes/profiles/family-agent/family-limit/bot.json").exists())
 
+        # 5. A relay deployed with CLAIM_SECRET rejects missing/wrong secrets without claiming, and accepts URL#secret.
+        guarded = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret="deploySecret42")
+        threading.Thread(target=guarded.serve_forever, daemon=True).start()
+        self.addCleanup(guarded.server_close)
+        self.addCleanup(guarded.shutdown)
+        guarded_url = f"http://127.0.0.1:{guarded.server_address[1]}"
+
+        no_sec = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{guarded_url}\n", home=other_home)
+        self.assertNotEqual(no_sec.returncode, 0)
+        self.assertIn("claim secret is wrong", no_sec.stderr)
+        bad_sec = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{guarded_url}#wrong\n", home=other_home)
+        self.assertNotEqual(bad_sec.returncode, 0)
+        self.assertIn("claim secret is wrong", bad_sec.stderr)
+
+        good_sec = self.run_python_own_relay(
+            "family_limit.py", "setup", typed=f"7:new\n{guarded_url}#deploySecret42\n", home=other_home
+        )
+        self.assertEqual(good_sec.returncode, 0, good_sec.stderr)
+        other_bot = json.loads((other_home / ".hermes/profiles/family-agent/family-limit/bot.json").read_text(encoding="utf-8"))
+        self.assertEqual(other_bot["relay"]["url"], guarded_url, "fragment secret is not stored in relay URL")
+        self.assertNotIn("deploySecret42", good_sec.stdout + good_sec.stderr + json.dumps(other_bot))
+
     def test_moves_counters_to_own_relay(self):
         # 1. Start on legacy ntfy.sh (self.web) with Sam (real counter, RELAY=null) and Kim (second computer on ntfy).
         service1 = self.start_bot()
@@ -3309,6 +3331,96 @@ class FamilyLimitTest(unittest.TestCase):
             urllib.request.urlopen(req, timeout=5).close()
         (fc / "pause.json").write_text(json.dumps({"gemini": {"until": int(time.time()) + 3600}}), encoding="utf-8")
         self.assertEqual(self.hook("PreInvocation", chat, conversationId="own2"), {}, "latest {} pause lifts local pause")
+
+    def test_counter_installed_during_move_is_polled(self):
+        # Start on legacy relay with ZERO counters installed yet, then switch to own_relay.
+        service1 = self.start_bot()
+        service1.kill()
+        service1.wait()
+        self.web.updates.clear()
+        self.web.sent.clear()
+
+        setup_res = self.run_python_own_relay("family_limit.py", "setup", typed=f"{self.own_relay_url}\n")
+        self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
+        bot_cfg = json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))
+        relay_tok = bot_cfg["relay"]["token"]
+
+        service2 = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
+                                    env=self.env_without_relay(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(service2.stdout.close)
+        self.addCleanup(service2.wait)
+        self.addCleanup(service2.kill)
+
+        def check_own(*quota, times=1):
+            if quota:
+                self.quota(*quota)
+            self.run_python_own_relay("-c", f"import family_limit\nfor _ in range({times}): family_limit.check()")
+
+        # Startup check asks owner to approve the new relay-embedded counter; owner has NOT approved yet.
+        self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
+
+        # Pat joins DURING the move window before the owner approves the release.
+        self.add("Pat", 5, 1)
+        self.later(10)
+        pat_code = self.code(1)
+        self.assertIn("const RELAY = null;", self.web.files[1])
+        self.assertIn(f"http://127.0.0.1:{self.web.server_port}/{pat_code}", self.web.files[1])
+
+        home = self.sam = self.home / "pat"
+        self.hooks = home / ".gemini/config/hooks.json"
+        self.hooks.parent.mkdir(parents=True)
+        self.hooks.write_text("{}")
+        self.program = home / "family-counter.js"
+        self.program.write_text(self.web.files[1], encoding="utf-8")
+        (home / "bin").mkdir()
+        (home / "bin/node").symlink_to(shutil.which("node"))
+        (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
+        (home / "bin/launchctl").chmod(0o755)
+        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "150",
+                        "FAMILY_COUNTER_IDLE_MS": "0"}
+        self.assertIn("Done. Restart Antigravity", self.node(self.program))
+        self.installed = home / ".family-counter/family-counter.js"
+        (home / ".family-counter/since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
+
+        # Pat works while still on the legacy relay -> usage must be polled and attributed to Pat (zero Unknown!).
+        chat = home / "pat1.jsonl"
+        self.write(chat, 0, "gemini-4-pro", 800000, 0, 2000)
+        self.assertEqual(self.hook("PostInvocation", chat, conversationId="pat1"), {})
+        self.assertEqual(self.hook("Stop", chat, conversationId="pat1"), {})
+        self.wait_for(1)
+
+        check_own(0.90, 1.0, times=5)
+        self.later(4000)
+        check_own(0.90, 1.0, times=1)
+        self.web.sent.clear()
+        mid_use = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(mid_use["people"][pat_code]["used"]["Gemini"], 0.10, places=6)
+        self.assertAlmostEqual(mid_use["quotas"]["Gemini"]["unknown"], 0.0, places=6)
+
+        # Now owner approves the release -> offered on legacy relay -> Pat's counter updates and moves to own_relay.
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
+            "id": "rel_pat", "from": {"id": OWNER}, "data": self.web.buttons[-1]["callback_data"]}})
+        self.assertIn("The new counter is out", self.answers(1)[0][1])
+        check_own(times=1)
+        self.node(self.installed, "check")
+
+        def own_poll(topic: str) -> list[dict]:
+            req = urllib.request.Request(
+                f"{self.own_relay_url}/{topic}/json?poll=1&since=all",
+                headers={"Authorization": f"Bearer {relay_tok}"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return [json.loads(line) for line in resp.read().decode("utf-8").splitlines() if line.strip()]
+
+        end = time.time() + 8
+        while not own_poll(pat_code) and time.time() < end:
+            time.sleep(0.05)
+        self.assertGreater(len(own_poll(pat_code)), 0)
+
+        check_own(times=1)
+        check_own(times=1)
+        done_use = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertNotIn("move", done_use)
 
 
 if __name__ == "__main__":

@@ -434,7 +434,6 @@ def sync_relay_move(bot, use, base_url, now):
     if prev_url is None and (use.get("last") or use.get("people")) and base_url != DEFAULT_RELAY:
         prev_url = DEFAULT_RELAY
     if prev_url and prev_url != base_url:
-        codes = [code for code in bot["people"] if use.get("people", {}).get(code, {}).get("counter")]
         for person in use.get("people", {}).values():
             person.pop("pause", None)
             for comp in person.get("computers", {}).values():
@@ -442,11 +441,16 @@ def sync_relay_move(bot, use, base_url, now):
         old_last = use.get("last", {"time": bot["since"], "ids": []})
         use["last"] = {"time": max(0, int(now) - DAY // 2), "ids": []}
         use["offered"] = [0, 0]
-        if codes:
-            use["move"] = {"from": prev_url, "codes": codes, "final_read": [], "last": old_last}
-        else:
-            use.pop("move", None)
+        use["move"] = {"from": prev_url, "codes": list(bot["people"]), "final_read": [], "last": old_last}
     use["relay"] = base_url
+
+
+def move_pending(use, bot, now, released):
+    """Codes whose counters may still report to the old relay during a move."""
+    if not released:
+        return list(bot["people"])
+    return [code for code in bot["people"]
+            if any(not c.get("moved") for c in active_computers(use, code, now))]
 
 
 def ingest_messages(messages, last, bot, use, now, moved=False):
@@ -528,19 +532,20 @@ def collect(bot, use):
         if now - use.get("heard", now) > DAY / 2:
             use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
         use["heard"] = now
-        use["last"] = ingest_messages(
-            messages, last, bot, use, now,
-            moved=bool(token or base_url != DEFAULT_RELAY or use.get("move")),
-        )
+        use["last"] = ingest_messages(messages, last, bot, use, now, moved=True)
     except OFFLINE:
         pass  # The next run gets them.
 
     move = use.get("move")
     if not move:
         return
-    move["codes"] = [c for c in move.get("codes", []) if c in bot["people"]]
-    move["final_read"] = [c for c in move.get("final_read", []) if c in bot["people"] and c not in move["codes"]]
-    poll_codes = [*move["codes"], *move["final_read"]]
+    released = relay_line(bot) in load(RELEASE).get("program", "")
+    codes = [c for c in move.get("codes", []) if c in bot["people"]]
+    for code in move_pending(use, bot, now, released):
+        if code not in codes:
+            codes.append(code)
+    final_read = [c for c in move.get("final_read", []) if c in bot["people"] and c not in codes]
+    poll_codes = [*codes, *final_read]
     old_ok = True
     if poll_codes:
         old_last = move.get("last", {"time": bot["since"], "ids": []})
@@ -550,13 +555,14 @@ def collect(bot, use):
         except OFFLINE:
             old_ok = False
     if old_ok:
-        move["final_read"] = []
-    for code in list(move["codes"]):
-        active = [c for c in computers_of(use, code) if c["last"] >= now - 14 * DAY]
-        if all(c.get("moved") for c in active):
-            move["codes"].remove(code)
-            move["final_read"].append(code)
-    if not move["codes"] and not move["final_read"]:
+        final_read = []
+    still_old = set(move_pending(use, bot, now, released))
+    for code in list(codes):
+        if code not in still_old:
+            codes.remove(code)
+            final_read.append(code)
+    move["codes"], move["final_read"] = codes, final_read
+    if released and not codes and not final_read:
         use.pop("move", None)
 
 
@@ -615,6 +621,10 @@ def note_computer(person, report, when, moved=False):
 def computers_of(use, code):
     """What each of this person's counters last said about itself."""
     return use.get("people", {}).get(code, {}).get("computers", {}).values()
+
+
+def active_computers(use, code, now):
+    return [c for c in computers_of(use, code) if c["last"] >= now - 14 * DAY]
 
 
 def problem_text(computer):
@@ -1149,14 +1159,22 @@ def by_hand(use, bot):
             and not any(computer["version"] for computer in computers_of(use, code))]
 
 
+def relay_line(bot):
+    base_url, token = active_relay(bot)
+    if not token:
+        return "const RELAY = null;"
+    return f"const RELAY = {json.dumps({'base': base_url, 'token': token})};"
+
+
 def counter_program(bot):
     """The counter source on disk with the family's own relay (if configured) baked in before signing."""
     program = COUNTER.read_text(encoding="utf-8")
-    base_url, token = active_relay(bot)
-    if not token:
+    marker, line = "const RELAY = null;", relay_line(bot)
+    if line == marker:
         return program
-    relay_cfg = json.dumps({"base": base_url, "token": token})
-    return program.replace("const RELAY = null;", f"const RELAY = {relay_cfg};", 1)
+    if marker not in program:
+        raise RuntimeError("Counter source is missing const RELAY = null;")
+    return program.replace(marker, line, 1)
 
 
 def ask_release(use, bot):
@@ -1208,7 +1226,8 @@ def offer_release(use, bot):
     move = use.get("move")
     version, at = use.get("offered", [0, 0])
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
-    moving = bool(move and move.get("codes"))
+    released = relay_line(bot) in new.get("program", "")
+    moving = bool(move and released and (move.get("codes") or move.get("final_read")))
     if (behind or moving) and (version != new["version"] or time.time() - at > AGAIN):
         packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
         pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
@@ -1841,14 +1860,14 @@ def move_line(use, people):
     now = time.time()
     total, moved_count, waiting = 0, 0, []
     for code, person in people.items():
-        active = [c for c in computers_of(use, code) if c["last"] >= now - 14 * DAY]
+        active = active_computers(use, code, now)
         for comp in active:
             total += 1
             if comp.get("moved"):
                 moved_count += 1
             else:
                 waiting.append(f"{person['name']}'s {comp['system']}")
-        if not active and code in move.get("codes", ()):
+        if not active and use.get("people", {}).get(code, {}).get("counter") and code in move.get("codes", ()):
             total += 1
             waiting.append(person["name"])
     if waiting:
@@ -1890,8 +1909,8 @@ def own_counter(bot, code):
     version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
     program = counter_program(bot) if is_owner else released["program"]
     base_url, token = active_relay(bot)
-    if token and f'const RELAY = {json.dumps({"base": base_url, "token": token})};' not in program:
-        move = load(USE).get("move")
+    move = load(USE).get("move")
+    if (token or move) and relay_line(bot) not in program:
         base_url = move["from"] if isinstance(move, dict) and move.get("from") else DEFAULT_RELAY
     config = json.dumps({"url": f"{base_url}/{code}", "updates": f"{base_url}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
@@ -2181,16 +2200,21 @@ def run_agent(command, folder, text):
 # -------------------------------------------------------------------- Setup
 
 
-def claim_relay(url, old_token=""):
-    base = clean_relay_url(url)
+def claim_relay(url):
+    raw, _, secret = (url or "").strip().partition("#")
+    base = clean_relay_url(raw)
     if not base or base == DEFAULT_RELAY:
         return None
     new_token = secrets.token_urlsafe(32)
+    payload = {"token": new_token}
+    if secret.strip():
+        payload["claim"] = secret.strip()
     try:
-        post(f"{base}/_claim", json.dumps({"token": new_token}).encode("utf-8"),
-             "application/json", wait=30, headers=relay_headers(old_token))
+        post(f"{base}/_claim", json.dumps(payload).encode("utf-8"), "application/json", wait=30)
     except urllib.error.HTTPError as error:
-        if error.code in (401, 403, 409):
+        if error.code == 401:
+            raise RuntimeError("The claim secret is wrong. Paste the whole URL#secret from deploy.") from None
+        if error.code in (403, 409):
             raise RuntimeError("This relay is already claimed.") from None
         raise RuntimeError(f"Could not claim relay ({error.code}).") from None
     except OFFLINE as error:
@@ -2287,7 +2311,7 @@ def ask_token():
 def ask_relay():
     if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
         try:
-            return input("Own relay URL (leave blank for ntfy.sh): ").strip()
+            return input("Own relay URL#secret (leave blank for ntfy.sh): ").strip()
         except EOFError:
             return ""
     result = subprocess.run(["osascript", "-e", RELAY_BOX], capture_output=True, text=True)
@@ -2304,7 +2328,7 @@ text returned of (display dialog "Paste the family bot token from BotFather, the
 
 RELAY_BOX = '''
 tell me to activate
-set d to display dialog "Paste your own relay URL (or leave blank to use ntfy.sh)." \
+set d to display dialog "Paste the URL#secret printed by deploy.sh (or leave blank to use ntfy.sh)." \
     default answer "" with title "Antigravity family bot" buttons {"Use ntfy.sh", "Save"} default button "Save"
 if button returned of d is "Save" then return text returned of d
 return ""

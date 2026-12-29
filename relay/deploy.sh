@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploys the self-hosted family relay to Google Cloud Run + Firestore Enterprise.
-# Leaves the relay UNCLAIMED so `python3 family_limit.py setup` on the owner's Mac claims it first.
+# Leaves the relay UNCLAIMED (protected by CLAIM_SECRET) so `python3 family_limit.py setup` on the owner's Mac claims it.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -13,6 +13,7 @@ fi
 
 SERVICE_NAME="${SERVICE_NAME:-family-relay}"
 DATABASE_ID="${FIRESTORE_DATABASE:-family-relay-db}"
+CLAIM_SECRET="${CLAIM_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
 
 STARTER_TAG="$(gcloud resource-manager tags bindings list \
   --parent="//cloudresourcemanager.googleapis.com/projects/${PROJECT_ID}" \
@@ -88,12 +89,9 @@ if [ -n "${STARTER_TAG}" ]; then
   RUN_EXTRA+=(--max=1 --no-cpu-boost)
 fi
 
-ENV_VARS="FIRESTORE_DATABASE=${DATABASE_ID}"
+ENV_VARS="FIRESTORE_DATABASE=${DATABASE_ID},CLAIM_SECRET=${CLAIM_SECRET}"
 if [ -n "${RELAY_COLLECTION_PREFIX:-}" ]; then
   ENV_VARS="${ENV_VARS},RELAY_COLLECTION_PREFIX=${RELAY_COLLECTION_PREFIX}"
-fi
-if [ -n "${RELAY_ALLOW_CLEANUP:-}" ]; then
-  ENV_VARS="${ENV_VARS},RELAY_ALLOW_CLEANUP=${RELAY_ALLOW_CLEANUP}"
 fi
 
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
@@ -118,4 +116,4 @@ SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --quiet)"
 
 echo "Deployed unclaimed relay at: ${SERVICE_URL}"
-echo "Paste this URL when running: python3 family_limit.py setup"
+echo "Paste this into setup (python3 family_limit.py setup): ${SERVICE_URL}#${CLAIM_SECRET}"

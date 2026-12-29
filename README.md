@@ -54,15 +54,15 @@ Tell the agent what its job is. Copy `agent/SOUL.md` from this repository to `~/
 ./relay/deploy.sh
 ```
 
-It prints an unclaimed `https://...run.app` URL. Leave it unclaimed until the next step so only your Mac generates and holds the shared secret.
+It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a one-time claim secret. Leave it unclaimed until the next step so only your Mac generates and holds the bearer token.
 
-**5. Switch it on.** Paste the Telegram bot token (and your relay URL, or leave it blank for `ntfy.sh`) into the boxes that open:
+**5. Switch it on.** Paste the Telegram bot token (and your `URL#secret` from `deploy.sh`, or leave it blank for `ntfy.sh`) into the boxes that open:
 
 ```
 python3 family_limit.py setup
 ```
 
-When you paste a relay URL, `setup` generates a random shared secret on your Mac, claims the relay once, and stores the URL and secret in `bot.json` (`0600`). To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
+When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
 
 **6. Open the link that it prints and tap Start.** The bot knows you from Hermes' own list of allowed users, `TELEGRAM_ALLOWED_USERS` in `~/.hermes/.env`. The first one there must be you.
 
@@ -136,7 +136,7 @@ The bot writes to you once about each problem, and only to you. It needs about 3
 
 **When there is a new version of the counter,** put it on this computer with `git pull` and the setup. You can try it on your own computers first, because `/counter` gives you the newest one and everyone else the last one that you released. The bot then asks you if it should go to everyone. After you tap **Yes, send it**, each computer takes it within about an hour. It checks that the version was signed on your computer, tries it, and keeps the old one if it doesn't work. The key for that is made in the setup and never leaves your computer.
 
-**To move existing counters from `ntfy.sh` to your own relay,** deploy `./relay/deploy.sh`, run `git pull` and `python3 family_limit.py setup`, and paste the new relay URL to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Each family computer verifies the signature, tests the new relay connection, and switches over automatically—nobody in the family has to run anything by hand. As soon as all of a person's active computers have reported on the new relay, the bot reads `ntfy.sh` one final time for them and stops polling `ntfy.sh`. `/usage` shows the live move progress until every computer has moved.
+**To move existing counters from `ntfy.sh` to your own relay,** deploy `./relay/deploy.sh`, run `git pull` and `python3 family_limit.py setup`, and paste the `URL#secret` line printed by `deploy.sh` to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Each family computer verifies the signature, tests the new relay connection, and switches over automatically—nobody in the family has to run anything by hand. As soon as all of a person's active computers have reported on the new relay, the bot reads `ntfy.sh` one final time for them and stops polling `ntfy.sh`. `/usage` shows the live move progress until every computer has moved.
 
 **To move the bot to another computer,** copy the whole folder `~/.hermes/profiles/family-agent/family-limit` and the plan file, and run the setup there. Without that folder, everyone has to join and set up the counter again.
 
