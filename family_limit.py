@@ -593,6 +593,15 @@ def reset_quota(use, name, start, left, reset, since, reason, back=False, at=Non
     return quota
 
 
+def hold_reset(quota, reset, old_reset, now):
+    """Holds a new reset_time up to RESET_RACE_GRACE while remaining_fraction has not refreshed."""
+    pending = quota.get("pending_reset")
+    if (not isinstance(pending, list) or len(pending) not in (2, 3)
+            or abs(seconds(pending[1]) - seconds(reset)) >= 3600):
+        pending = quota["pending_reset"] = [now, reset, old_reset <= now + RESET_RACE_GRACE]
+    return now - pending[0] < RESET_RACE_GRACE
+
+
 def split(readings, use):
     """Splits what was used of the real weekly quota between the people.
 
@@ -625,30 +634,37 @@ def split(readings, use):
 
             if (sched_due or early_shift) and refreshed:
                 reason = "scheduled_reset" if sched_due else "early_reset"
-                since = int(min(old_reset, at)) if sched_due else int(at)
+                since = int(min(old_reset, at)) if sched_due else int(min(quota["at"], at))
                 quota = reset_quota(
                     use, name, 1.0, left, reset, since, reason,
                     back=quota["left"] <= 0, at=since,
                 )
-            elif sched_due and not refreshed:
-                # Race guard: old reset_time passed and Google published next week's reset_time
-                # before remaining_fraction refreshed. Hold old reset_time up to RESET_RACE_GRACE.
-                pending = quota.get("pending_reset")
-                if not isinstance(pending, list) or len(pending) != 2 or abs(seconds(pending[1]) - new_reset) >= 3600:
-                    quota["pending_reset"] = [now, reset]
-                    pending = quota["pending_reset"]
-                if now - pending[0] >= RESET_RACE_GRACE:
-                    quota = reset_quota(
-                        use, name, left, left, reset, int(at), "scheduled_reset",
-                        back=quota["left"] <= 0, at=at,
-                    )
-                else:
+            elif (sched_due or early_shift) and not refreshed:
+                # Hold old reset_time up to RESET_RACE_GRACE in case remaining_fraction refreshes next.
+                # Boundary rotations cut over as scheduled_reset; mid-week postponements adopt reset without wiping.
+                if hold_reset(quota, reset, old_reset, now):
                     keep_old_reset = True
-            elif early_shift and not refreshed:
-                # reset_time jumped ahead before old deadline while left has not refreshed:
-                # preserve old reset_time so a subsequent jump to 100% triggers early_reset,
-                # without swallowing any real drops in the meantime.
-                keep_old_reset = True
+                else:
+                    pending = quota.pop("pending_reset", [])
+                    was_due = pending[2] if len(pending) > 2 else sched_due
+                    if was_due:
+                        quota = reset_quota(
+                            use, name, left, left, reset, int(at), "scheduled_reset",
+                            back=quota["left"] <= 0, at=at,
+                        )
+                    else:
+                        quota.pop("reported", None)
+                        append_audit(quota, {
+                            "kind": "reset",
+                            "at": now,
+                            "reason": "postponed",
+                            "start": round(quota["start"], 6),
+                            "left": round(left, 6),
+                        })
+                        log_event(
+                            f"quota reset [{name}] reason=postponed "
+                            f"start={quota['start']:.3f} left={left:.3f} reset={reset}"
+                        )
             elif full_gift or partial_gift:
                 already_full = quota["left"] >= 0.995 and (quota["low"] < 0.98 or fin > 0.005)
                 reason = "auto_heal" if (full_gift and already_full) else ("gift_full_reset" if full_gift else "gift_partial_reset")

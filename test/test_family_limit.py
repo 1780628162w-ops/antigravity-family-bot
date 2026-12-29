@@ -2901,7 +2901,88 @@ class FamilyLimitTest(unittest.TestCase):
         got2 = sorted([r[1:6] for r in all_rows()[before2:]])
         self.assertEqual(got2, [["gemini-4-neon", 1, 6000, 0, 600], ["gemini-4-pro", 1, 4000, 0, 400]])
 
+    def test_reset_postponed_without_refill_keeps_week(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        sam_code = self.code(1)
+        self.later(10)
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "post1"])
+        self.settle(0.90, 1.0)
+        self.later(4000)
+        self.check()
+
+        # 1. Google pushes reset_time out by +7 days without refilling remaining_fraction.
+        next_reset = "2030-01-09T06:09:09Z"
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": next_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        mid = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(mid["quotas"]["Gemini"]["reset"], RESET)
+        self.assertAlmostEqual(mid["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
+
+        # After RESET_RACE_GRACE with no refill, adopt the postponed reset_time without wiping shares.
+        self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 1000))
+        self.check(times=1)
+        adopted = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(adopted["quotas"]["Gemini"]["reset"], next_reset)
+        self.assertAlmostEqual(adopted["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
+        self.assertAlmostEqual(adopted["quotas"]["Gemini"]["unknown"], 0.0, places=6)
+        self.assertIn("[reset:postponed]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
+
+        # 2. Even if the bot sleeps after noticing a mid-week postponement until past the old deadline, it must not wipe.
+        self.end_week(-7200)  # Old deadline is 2 hours in the future when postponement is first seen.
+        later_reset = "2030-01-16T06:09:09Z"
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": later_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        self.end_week(60)  # Old deadline has now passed while Mac was asleep.
+        self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 8000))
+        self.check(times=1)
+        after_old = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(after_old["quotas"]["Gemini"]["reset"], later_reset)
+        self.assertAlmostEqual(after_old["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
+
+        # A subsequent refill to 100% still clears shares via gift_full_reset.
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": later_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=1)
+        refilled = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(refilled["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+
+    def test_early_reset_attributes_gap_between_readings(self):
+        self.start_bot()
+        self.add("Sam", 5, 1)
+        sam_code = self.code(1)
+        self.later(10)
+        self.report(1, [0, "gemini-4-pro", 5, 1000000, 0, 0, "pre_er"])
+        self.settle(0.80, 1.0)
+        self.later(4000)
+        self.check()
+
+        # Previous reading was 3 minutes ago; Google resets early to 100% and Sam uses 5% 1 minute ago.
+        self.later(180)
+        self.report(1, [1, "gemini-4-pro", 2, 1000000, 0, 0, "in_gap"])
+        next_reset = "2030-01-09T06:09:09Z"
+        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
+            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.95, "reset_time": next_reset}]},
+            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
+        ]}}}))
+        self.check(times=5)
+        self.later(4000)
+        self.check(times=1)
+        done = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.assertEqual(done["quotas"]["Gemini"]["reset"], next_reset)
+        self.assertAlmostEqual(done["people"][sam_code]["used"]["Gemini"], 0.05, places=6)
+        self.assertAlmostEqual(done["quotas"]["Gemini"]["unknown"], 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
