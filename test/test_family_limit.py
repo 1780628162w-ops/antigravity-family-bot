@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import functools
 import gzip
 import json
 import os
@@ -20,10 +21,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROJECT = Path(__file__).resolve().parent.parent
-if str(PROJECT) not in sys.path:
-    sys.path.insert(0, str(PROJECT))
+TEST_DIR = Path(__file__).resolve().parent
+PROJECT = TEST_DIR.parent
+for _p in (str(PROJECT), str(TEST_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 from relay import main as relay_main  # noqa: E402
+from test_relay import serve  # noqa: E402
 
 OWNER, GROUP = 9, -5
 RESET = "2030-01-02T06:09:09Z"
@@ -117,15 +121,15 @@ class FamilyLimitTest(unittest.TestCase):
         web.token, web.updates, web.sent, web.other, web.blocked, web.relayed, web.files = "7:new", [], [], [], {}, [], {}
         web.members, web.buttons, web.closed, web.on_relay, web.ntfy_gets = [], [], False, None, 0
         web.handle_error = lambda *args: None  # The service hangs up when the test stops it.
-        threading.Thread(target=web.serve_forever, daemon=True).start()
-        self.addCleanup(web.server_close)
-        self.addCleanup(web.shutdown)
+        serve(self, web)
 
-        own_relay = self.own_relay = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore())
-        threading.Thread(target=own_relay.serve_forever, daemon=True).start()
-        self.addCleanup(own_relay.server_close)
-        self.addCleanup(own_relay.shutdown)
-        self.own_relay_url = f"http://127.0.0.1:{own_relay.server_address[1]}"
+    @functools.cached_property
+    def own_relay_url(self):
+        self.own_relay = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore())
+        return serve(self, self.own_relay)
+
+    def saved(self, name="use.json"):
+        return json.loads((self.folder / name).read_text(encoding="utf-8"))
 
     def command(self, name, body):
         path = self.home / ".local/bin" / name
@@ -133,19 +137,19 @@ class FamilyLimitTest(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def quota(self, gemini, other):
+    def quota(self, gemini, other=1.0, reset=RESET):
         # The parts of "agy usage --json" (1.6.4) that matter here.
         (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
             {"buckets": [
-                {"id": "gemini-weekly", "remaining_fraction": gemini, "reset_time": RESET},
+                {"id": "gemini-weekly", "remaining_fraction": gemini, "reset_time": reset},
                 {"id": "gemini-5h", "remaining_fraction": 0.01, "reset_time": RESET}]},
             {"buckets": [
                 {"id": "3p-weekly", "remaining_fraction": other, "reset_time": RESET},
                 {"id": "3p-5h", "disabled": True, "remaining_fraction": 1}]},
         ]}}}))
 
-    def run_python(self, *args, typed=""):
-        result = subprocess.run([sys.executable, *args], env=self.env(), input=typed, cwd=PROJECT,
+    def run_python(self, *args, typed="", env=None):
+        result = subprocess.run([sys.executable, *args], env=env or self.env(), input=typed, cwd=PROJECT,
                                 capture_output=True, text=True)
         self.assertNotIn("Traceback", result.stderr)
         return result
@@ -155,19 +159,27 @@ class FamilyLimitTest(unittest.TestCase):
         return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
                 "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url, "FAMILY_LIMIT_CHECK_SECONDS": "9999"}
 
+    def own_env(self, home=None):
+        return {k: v for k, v in {**self.env(), "HOME": str(home or self.home)}.items() if k != "FAMILY_LIMIT_RELAY"}
+
     def setup_bot(self, token=""):
         return self.run_python("family_limit.py", "setup", typed=token + "\n")
 
-    def check(self, *quota, times=5):
+    def check(self, *quota, times=5, env=None):
         """What the service does every 3 minutes. A drop counts from the fifth reading."""
         if quota:
             self.quota(*quota)
-        self.run_python("-c", f"import family_limit\nfor _ in range({times}): family_limit.check()")
+        self.run_python("-c", f"import family_limit\nfor _ in range({times}): family_limit.check()", env=env)
 
     def say(self, chat, text, sender=None, **more):
         self.web.updates.append({"update_id": len(self.web.updates) + 1, "message": {
             "message_id": 70, "text": text, "from": {"id": sender or chat, "first_name": f"Person {sender or chat}"},
             "chat": {"id": chat, "type": "private"} if chat > 0 else {"id": chat, "type": "supergroup", "title": "family"}, **more}})
+
+    def press(self, sender=OWNER, data=None, query_id="old", **who):
+        self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
+            "id": query_id, "from": {"id": sender, **who},
+            "data": self.web.buttons[-1]["callback_data"] if data is None else data}})
 
     def answers(self, count):
         end = time.time() + 10
@@ -179,6 +191,14 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(len(sent), count, sent)
         return [(chat, re.sub(r"(resets|until) \w{3} \d+ \w{3}, \d+:\d\d [AP]M", r"\1 DATE", text)) for chat, text in sent]
 
+    def serve_bot(self, env=None):
+        service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
+                                   env=env or self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(service.stdout.close)
+        self.addCleanup(service.wait)
+        self.addCleanup(service.kill)
+        return service
+
     def start_bot(self):
         self.folder.mkdir(parents=True, exist_ok=True)
         key_file = self.folder / "update-key.pem"
@@ -186,13 +206,9 @@ class FamilyLimitTest(unittest.TestCase):
             key_file.touch(mode=0o600)
             key_file.write_bytes(self._shared_key)
         self.assertIn("The family bot is running", self.setup_bot("7:new").stdout)
-        service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"], env=self.env(),
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.addCleanup(service.stdout.close)
-        self.addCleanup(service.wait)
-        self.addCleanup(service.kill)
+        service = self.serve_bot()
         self.assertRegex(self.answers(1)[0][1], "^Our Antigravity family plan\nGemini: ", "the first check")
-        while not json.loads((self.folder / "use.json").read_text()).get("quotas"):
+        while not self.saved().get("quotas"):
             time.sleep(0.02)
         return service
 
@@ -212,9 +228,22 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.relayed.append({"id": f"m{len(self.web.relayed)}", "time": int(time.time()), "event": "message",
                                  "topic": self.code(chat), "message": json.dumps({**state, "use": rows})})
 
+    def own_poll(self, topic, since="all", url=None, token=None):
+        relay = self.saved("bot.json")["relay"]
+        req = urllib.request.Request(f"{url or relay['url']}/{topic}/json?poll=1&since={since}",
+                                     headers={"Authorization": f"Bearer {token or relay['token']}"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return [json.loads(line) for line in resp if line.strip()]
+
+    def own_post(self, topic, payload, url=None, token=None):
+        relay = self.saved("bot.json")["relay"]
+        data = (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
+        req = urllib.request.Request(f"{url or relay['url']}/{topic}", data=data, method="POST",
+                                     headers={"Authorization": f"Bearer {token or relay['token']}", "Content-Type": "text/plain"})
+        urllib.request.urlopen(req, timeout=5).close()
+
     def link(self, name):
-        bot = json.loads((self.folder / "bot.json").read_text())
-        return "https://t.me/Family_bot?start=" + next(p["invite"] for p in bot["people"].values() if p["name"] == name)
+        return "https://t.me/Family_bot?start=" + next(p["invite"] for p in self.saved("bot.json")["people"].values() if p["name"] == name)
 
     def use(self, chat, gemini, other=0, minutes_ago=0):
         """Requests of the same size."""
@@ -227,10 +256,9 @@ class FamilyLimitTest(unittest.TestCase):
         return json.loads(found[-1]) if found else None
 
     def state(self, change):
-        path = self.folder / "use.json"
-        state = json.loads(path.read_text())
+        state = self.saved()
         change(state)
-        path.write_text(json.dumps(state))
+        (self.folder / "use.json").write_text(json.dumps(state))
 
     def later(self, seconds):
         """Makes everything in the saved state older."""
@@ -239,7 +267,6 @@ class FamilyLimitTest(unittest.TestCase):
                 quota["at"] -= seconds
                 quota["since"] -= seconds
                 quota["drops"] = [[begin - seconds, end - seconds, drop] for begin, end, drop in quota["drops"]]
-                quota["final"]["until"] -= seconds
             for readings in state["recent"].values():
                 for reading in readings:
                     reading[0] -= seconds
@@ -276,16 +303,16 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual([c["command"] for c in in_groups[0]], ["usage"])
 
         # Setting up again needs no token. A new token keeps everything.
-        saved = json.loads((self.folder / "bot.json").read_text())
+        saved = self.saved("bot.json")
         self.assertEqual(saved["plan"], str(self.home / "family-plan.md"))
         self.assertIn("The family bot is running", self.setup_bot().stdout)
         self.web.token = "7:newer"
         self.setup_bot("7:newer")
-        self.assertEqual(json.loads((self.folder / "bot.json").read_text()), {**saved, "token": "7:newer"})
+        self.assertEqual(self.saved("bot.json"), {**saved, "token": "7:newer"})
         other = self.home / "new folder/other.md"
         self.run_python("family_limit.py", "setup", str(other))
         self.setup_bot()
-        self.assertEqual(json.loads((self.folder / "bot.json").read_text())["plan"], str(other))
+        self.assertEqual(self.saved("bot.json")["plan"], str(other))
         self.assertTrue(other.exists())
         self.folder.rename(self.home / "old")
         self.folder.parent.rmdir()
@@ -670,7 +697,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(percent(), 20)
         self.report(1, [60, "gemini-old", 1, 10000, 0, 0], [0, "gemini-4-pro", 1, 10000, 0, 0])  # A computer was offline since last week.
         self.check()
-        sam = json.loads((self.folder / "use.json").read_text())["people"][self.code(1)]
+        sam = self.saved()["people"][self.code(1)]
         self.assertEqual(list(sam["tokens"]["Gemini"]), ["gemini-4-pro"])
 
     def test_broken_counters(self):
@@ -771,7 +798,7 @@ class FamilyLimitTest(unittest.TestCase):
             return [now - then for now, then in zip(usage(), before)]
 
         def usage():
-            people = json.loads((self.folder / "use.json").read_text()).get("people", {})
+            people = self.saved().get("people", {})
             return [round(people.get(self.code(chat), {}).get("used", {}).get("Gemini", 0) * 400) for chat in (1, 2)]
 
         # At first, only the tokens count: new input once, cached input a tenth, and output 6 times.
@@ -804,8 +831,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         # Shared times teach nothing.
         def costs():
-            found = json.loads((self.folder / "use.json").read_text())["costs"]["Gemini"]
-            return {model: round(used / size * 1e8, 3) for model, (used, size) in found.items()}
+            return {model: round(used / size * 1e8, 3) for model, (used, size) in self.saved()["costs"]["Gemini"].items()}
 
         self.assertEqual(costs(), {light: 1, heavy: 3})
         # A new model can cost much more than the others. But if one that the bot knows seems to, someone without a counter worked,
@@ -822,12 +848,7 @@ class FamilyLimitTest(unittest.TestCase):
     def test_problem_with_the_shares(self):
         self.setup_bot("7:new")
         self.folder.joinpath("use.json").write_text('{"quotas": 5}')
-        service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
-                                   env={**self.env(), "FAMILY_LIMIT_CHECK_SECONDS": "0.1"},
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.addCleanup(service.stdout.close)
-        self.addCleanup(service.wait)
-        self.addCleanup(service.kill)
+        self.serve_bot({**self.env(), "FAMILY_LIMIT_CHECK_SECONDS": "0.1"})
         plan, problem = self.answers(2)
         self.assertIn("Gemini: 0% used", plan[1])
         self.assertIn("has a problem with the shares (AttributeError)", problem[1])
@@ -1046,8 +1067,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertNotIn(names["ben"], (self.folder / "bot.json").read_text())
 
         def tap(chat, name):
-            self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
-                "id": "1", "from": {"id": chat, "first_name": "Ben", "username": "ben_z"}, "data": names[name]}})
+            self.press(chat, names[name], "1", first_name="Ben", username="ben_z")
 
         tap(66, "ben")
         self.answers(0)
@@ -1067,16 +1087,13 @@ class FamilyLimitTest(unittest.TestCase):
         self.answers(3)
         self.assertIn(" has not joined yet: https://t.me/", write(OWNER, "/usage", "", 1)[0][1])
 
-    def install_counter(self):
-        """Sam's computer, with Antigravity's folders and the counter."""
-        self.start_bot()
-        self.add("Sam", 2, 1)
-        home = self.sam = self.home / "sam"
+    def computer(self, name="sam", chat=1, hooks="{}", since=False, **extra_env):
+        home = self.sam = self.home / name
         self.hooks = home / ".gemini/config/hooks.json"
         self.hooks.parent.mkdir(parents=True)
-        self.hooks.write_text('{"mine": {"Stop": []}}')
+        self.hooks.write_text(hooks)
         self.program = home / "family-counter.js"
-        self.program.write_text(self.web.files[1])
+        self.program.write_text(self.web.files[chat], encoding="utf-8")
         # Node often sits behind a link that stays the same when Node is updated.
         (home / "bin").mkdir()
         (home / "bin/node").symlink_to(shutil.which("node"))
@@ -1084,9 +1101,18 @@ class FamilyLimitTest(unittest.TestCase):
         (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
         (home / "bin/launchctl").chmod(0o755)
         self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "300",
-                        "FAMILY_COUNTER_IDLE_MS": "0"}
+                        "FAMILY_COUNTER_IDLE_MS": "0", **extra_env}
         self.assertIn("Done. Restart Antigravity", self.node(self.program))
         self.installed = home / ".family-counter/family-counter.js"
+        if since:
+            (home / ".family-counter/since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
+        return home
+
+    def install_counter(self):
+        """Sam's computer, with Antigravity's folders and the counter."""
+        self.start_bot()
+        self.add("Sam", 2, 1)
+        self.computer(hooks='{"mine": {"Stop": []}}')
 
     def node(self, *args):
         result = subprocess.run([f"{self.sam}/bin/node", *map(str, args)], env=self.sam_env, capture_output=True, text=True)
@@ -1327,21 +1353,17 @@ class FamilyLimitTest(unittest.TestCase):
             self.check(times=2)
             return self.answers(1)[0]
 
-        def press(sender=OWNER):
-            self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
-                "id": "old", "from": {"id": sender}, "data": self.web.buttons[-1]["callback_data"]}})
-
         # It goes out only after the owner's yes to exactly this version.
         chat, text = new_version(first + "// better\n")
         self.assertEqual(chat, OWNER)
         self.assertIn("Shall I send it to everyone?", text)
         self.assertNotIn("Sam", text)
-        press(sender=1)
+        self.press(1)
         self.answers(0)
         stale = self.web.buttons
         new_version(first + "// best\n")
         self.web.buttons, newest = stale, self.web.buttons
-        press()
+        self.press()
         self.assertIn("there is a newer one", self.answers(1)[0][1])
         self.check(times=1)
         self.assertEqual(look(), old)
@@ -1349,7 +1371,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.answers(2)
         self.assertNotIn("// best", self.web.files[1])
         self.web.buttons = newest
-        press()
+        self.press()
         self.assertIn("The new counter is out", self.answers(1)[0][1])
         self.check(times=1)
 
@@ -1393,7 +1415,7 @@ class FamilyLimitTest(unittest.TestCase):
         for broken in ("throw new Error('no');\n" + first, first.replace("await receive(CONFIG.updates, 30000);", "nothing();"),
                        "const CONFIG = {};\n"):
             new_version(broken)
-            press()
+            self.press()
             self.answers(1)
             self.check(times=1)
             self.assertEqual(look(), new)
@@ -1416,7 +1438,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.add("Kim", 2, 2)
         self.report(2, [0, "gemini-4-pro", 1, 10, 0, 5])
         self.assertIn("\n\nKim: these have to set it up once more", new_version(first + "// newest\n")[1])
-        press()
+        self.press()
         sent = self.answers(3)
         self.assertEqual([chat for chat, _ in sent], [2, 2, OWNER])
         self.assertIn("I sent the file with the steps to Kim.", sent[2][1])
@@ -1465,7 +1487,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("- Lin: 0 of 2 Pros (0%)", owner_late)
         self.assertIn("- Unknown, used without a counter: 0.4 Pros", owner_late)
         self.assertIn("- Used before I started counting: 10 Pros", owner_late)
-        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_data = self.saved()
         self.assertNotIn("gemini-4-pro", use_data.get("costs", {}).get("Gemini", {}))
 
         # 2. Poisoned legacy cost from an older bot is ignored and healed by clean usage.
@@ -1478,7 +1500,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(0.47, 1)  # 1% real weekly drop = 0.2 real Pros (never doubled to 0.4 Pros mid-week!).
         self.say(1, "/usage")
         self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
-        healed = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-pro"]
+        healed = self.saved()["costs"]["Gemini"]["gemini-4-pro"]
         self.assertAlmostEqual(healed[0] / healed[1], 1e-8, places=10)
 
         # 3. Warm start: with gemini-4-pro learned at 1e-8/token, a 30,000-token chat (expected 0.0003)
@@ -1719,7 +1741,7 @@ class FamilyLimitTest(unittest.TestCase):
         drain_send()
         self.assertEqual(all_rows()[before_rows:], [])
         self.check(times=1)
-        sam_reqs = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"][self.code(1)]["requests"]
+        sam_reqs = self.saved()["people"][self.code(1)]["requests"]
         self.assertEqual(len(sam_reqs), 1)
         self.assertEqual(sam_reqs[0][3], 500 + 6 * 5)
 
@@ -2020,7 +2042,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(0.94, 1)
         self.later(950)
         self.check()
-        use_p1 = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_p1 = self.saved()
         self.assertAlmostEqual(use_p1["people"][self.code(2)]["used"]["Gemini"], 0.02, places=6)
         self.assertAlmostEqual(use_p1["people"][self.code(1)]["used"]["Gemini"], 0.04, places=6)
         costs = use_p1["costs"]["Gemini"]
@@ -2034,7 +2056,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(0.92, 1)
         self.later(90000)
         self.check()
-        before_warm = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"]
+        before_warm = self.saved()["people"]
         sam_before = before_warm[self.code(1)]["used"]["Gemini"]
         kim_before = before_warm[self.code(2)]["used"]["Gemini"]
         self.report(2, [8, "gemini-4-pro", 1, 1000000, 0, 0, "k2"])
@@ -2045,7 +2067,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(0.86, 1)
         self.later(950)
         self.check()
-        after_warm = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        after_warm = self.saved()
         self.assertAlmostEqual(after_warm["people"][self.code(2)]["used"]["Gemini"] - kim_before, 0.02, places=6)
         self.assertAlmostEqual(after_warm["people"][self.code(1)]["used"]["Gemini"] - sam_before, 0.04, places=6)
         used, size = after_warm["costs"]["Gemini"]["gemini-4-pro"]
@@ -2061,15 +2083,15 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(0.84, 1)
         self.later(950)
         self.check()
-        used, size = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-hydrogen-high"]
+        used, size = self.saved()["costs"]["Gemini"]["gemini-4-hydrogen-high"]
         self.assertAlmostEqual(used, 0.02, places=6)
         self.assertAlmostEqual(size, 1000000, places=1)
         self.later(90000)
         self.check()
-        self.assertIn("two1", json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["quotas"]["Gemini"]["final"].get("learned", []))
+        self.assertIn("two1", self.saved()["quotas"]["Gemini"]["final"].get("learned", []))
         self.later(2 * 86400 + 100)
         self.check()
-        self.assertEqual(json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["quotas"]["Gemini"]["final"].get("learned", []), [])
+        self.assertEqual(self.saved()["quotas"]["Gemini"]["final"].get("learned", []), [])
 
         # P1 (Pre-upgrade poisoned [used, 0.0]): resets cleanly on the next single-user drop instead of inflating rate.
         def seed_zero_size(state):
@@ -2079,7 +2101,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.state(seed_zero_size)
         self.report(1, [0, "gemini-4-pro", 1, 100000, 0, 0, "heal0"])
         self.settle(0.838, 1)
-        u, s = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["costs"]["Gemini"]["gemini-4-pro"]
+        u, s = self.saved()["costs"]["Gemini"]["gemini-4-pro"]
         self.assertAlmostEqual(u, 0.002, places=6)
         self.assertAlmostEqual(s, 100000.0, places=1)
         self.assertAlmostEqual(u / s, 2e-8, places=11)
@@ -2105,7 +2127,7 @@ class FamilyLimitTest(unittest.TestCase):
         out = self.run_python("-c", "import json, family_limit; print(json.dumps(family_limit.read_quota()))").stdout
         self.assertEqual(json.loads(out), [["Claude and GPT", 0.75, RESET]])
         self.check(times=5)
-        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_data = self.saved()
         self.assertEqual(use_data["misses"], 0)
         self.assertAlmostEqual(use_data["quotas"]["Claude and GPT"]["left"], 0.75, places=6)
         self.quota(0.838, 0.75)
@@ -2125,7 +2147,7 @@ class FamilyLimitTest(unittest.TestCase):
             self.web.relayed.append({"id": f"m{len(self.web.relayed)}", "time": int(time.time()),
                                      "event": "message", "topic": lee_code, "message": bad})
         self.check(times=1)
-        lee = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"].get(lee_code, {})
+        lee = self.saved()["people"].get(lee_code, {})
         self.assertFalse(lee.get("counter"))
         self.assertFalse(lee.get("computers"))
         self.assertFalse(lee.get("requests"))
@@ -2184,7 +2206,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         self.state(inject_legacy)
         self.check(times=1)
-        reqs = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))["people"][sam_code]["requests"]
+        reqs = self.saved()["people"][sam_code]["requests"]
         self.assertEqual(len(reqs), 3)
         self.assertTrue(all(len(r) == 5 and isinstance(r[4], str) and r[4] for r in reqs), reqs)
         self.assertEqual(reqs[1][4], "keep1234")
@@ -2420,7 +2442,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("- Kim: 0 of 5 Pros (0%)", after)
         self.assertNotIn("Unknown", after)
         self.assertNotIn("gemini-4-pro:", after)
-        use_data = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_data = self.saved()
         self.assertAlmostEqual(use_data["quotas"]["Gemini"]["low"], 1.0, places=6)
         self.assertEqual(use_data["people"][self.code(1)]["requests"], [])
         self.assertIn("[reset:gift_full_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
@@ -2442,7 +2464,7 @@ class FamilyLimitTest(unittest.TestCase):
         # 1. Small 1% wobble right after week start (no finalized usage) stays a rebate, never a reset.
         self.check(0.99, 1.0)
         self.check(1.0, 1.0)
-        use_wobble = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_wobble = self.saved()
         self.assertEqual(use_wobble["quotas"]["Gemini"].get("audit", []), [])
         self.assertAlmostEqual(use_wobble["quotas"]["Gemini"]["low"], 1.0, places=6)
 
@@ -2453,7 +2475,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check()
         self.check(0.97, 1.0)
         self.check(0.95, 1.0)
-        use_rebate = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_rebate = self.saved()
         self.assertAlmostEqual(use_rebate["people"][self.code(1)]["used"]["Gemini"], 0.05, places=6)
         self.assertFalse(any(e.get("kind") == "reset" for e in use_rebate["quotas"]["Gemini"].get("audit", [])))
 
@@ -2487,23 +2509,15 @@ class FamilyLimitTest(unittest.TestCase):
 
         # Google advances reset_time by +7 days BEFORE remaining_fraction jumps back to 1.0.
         next_reset = "2030-01-09T06:09:09Z"
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": next_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
-        mid = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.check(0.90, 1.0, next_reset, times=1)
+        mid = self.saved()
         self.assertEqual(mid["quotas"]["Gemini"]["reset"], RESET, "old reset must NOT be overwritten during race")
         self.assertEqual(mid["quotas"]["Gemini"]["drops"], [], "no fake drop may be fabricated")
         self.assertAlmostEqual(mid["people"][self.code(1)]["used"]["Gemini"], 0.10, places=6)
 
         # Next poll: remaining_fraction refreshes to 1.0 -> clean early_reset with zero fake drops.
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": next_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
-        done = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.check(1.0, 1.0, next_reset, times=1)
+        done = self.saved()
         self.assertEqual(done["quotas"]["Gemini"]["reset"], next_reset)
         self.assertEqual(done["quotas"]["Gemini"]["drops"], [])
         self.assertAlmostEqual(done["people"][self.code(1)]["used"]["Gemini"], 0.0, places=6)
@@ -2517,14 +2531,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.check()
         self.end_week(60)
         later_reset = "2030-01-16T06:09:09Z"
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.85, "reset_time": later_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
+        self.check(0.85, 1.0, later_reset, times=1)
         self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 1000))
         self.check(times=1)
-        cut = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        cut = self.saved()
         self.assertEqual(cut["quotas"]["Gemini"]["reset"], later_reset)
         self.assertAlmostEqual(cut["quotas"]["Gemini"]["start"], 0.85, places=6)
         self.assertEqual(cut["quotas"]["Gemini"]["drops"], [])
@@ -2539,6 +2549,7 @@ class FamilyLimitTest(unittest.TestCase):
         # Inject corrupted legacy use.json: 100% left, low stuck at 0.86, leftover finalized shares + Unknown.
         def corrupt(state):
             state.setdefault("costs", {})["Gemini"] = {"gemini-4-pro": [0.04, 2000000.0]}
+            state["recent"]["Gemini"] = [[time.time() - 60, 1.0, RESET]]
             state["quotas"]["Gemini"].update(start=1.0, low=0.86, left=1.0, unknown=0.04, drops=[])
             state["quotas"]["Gemini"]["final"] = {
                 "used": {sam_code: 0.06, kim_code: 0.04}, "unknown": 0.04,
@@ -2549,7 +2560,8 @@ class FamilyLimitTest(unittest.TestCase):
 
         self.state(corrupt)
         self.check(1.0, 1.0, times=1)
-        healed = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        healed = self.saved()
+        self.assertLessEqual(healed["quotas"]["Gemini"]["since"], healed["quotas"]["Gemini"]["at"])
         self.assertAlmostEqual(healed["quotas"]["Gemini"]["low"], 1.0, places=6)
         self.assertAlmostEqual(healed["quotas"]["Gemini"]["unknown"], 0.0, places=6)
         self.assertAlmostEqual(healed["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
@@ -2578,7 +2590,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("Reset Gemini to the current quota.", reply)
         self.assertIn("- Sam: 0 of 2 Pros (0%)", reply)
         self.assertEqual(self.pause(1), {}, "manual /reset immediately lifts pause")
-        post_gem = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        post_gem = self.saved()
         self.assertAlmostEqual(post_gem["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
         self.assertAlmostEqual(post_gem["people"][sam_code]["used"]["Claude and GPT"], 0.05, places=6)
         self.assertIn("[reset:manual_reset]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
@@ -2586,8 +2598,7 @@ class FamilyLimitTest(unittest.TestCase):
         # Owner /reset claude resets Claude too.
         self.say(OWNER, "/reset claude")
         self.assertIn("Reset Claude and GPT to the current quota.", self.answers(1)[0][1])
-        post_all = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(post_all["people"][sam_code]["used"]["Claude and GPT"], 0.0, places=6)
+        self.assertAlmostEqual(self.saved()["people"][sam_code]["used"]["Claude and GPT"], 0.0, places=6)
 
     def test_unknown_lock_immutability_and_no_rounding_lookback(self):
         self.start_bot()
@@ -2659,7 +2670,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(1.0, 0.96)
         self.later(3000)
         self.check()
-        use_op = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_op = self.saved()
         self.assertAlmostEqual(use_op["people"][self.code(1)]["used"]["Claude and GPT"], 0.04, places=6)
         self.assertAlmostEqual(use_op["quotas"]["Claude and GPT"]["unknown"], 0.0, places=6)
         self.assertIn("claude-opus-5-5-high", use_op["costs"]["Claude and GPT"])
@@ -2671,7 +2682,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(1.0, 0.92)
         self.later(3000)
         self.check()
-        use_tiny = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_tiny = self.saved()
         self.assertGreater(use_tiny["quotas"]["Claude and GPT"]["unknown"], 0.03)
         self.assertLess(use_tiny["people"][self.code(1)]["used"]["Claude and GPT"], 0.05)
 
@@ -2741,7 +2752,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(1.0, 0.96)
         self.later(3000)
         self.check()
-        use_e2e = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        use_e2e = self.saved()
         self.assertAlmostEqual(use_e2e["people"][self.code(1)]["used"]["Claude and GPT"], 0.04, places=6)
         self.assertAlmostEqual(use_e2e["quotas"]["Claude and GPT"]["unknown"], 0.0, places=6)
 
@@ -2954,19 +2965,15 @@ class FamilyLimitTest(unittest.TestCase):
 
         # 1. Google pushes reset_time out by +7 days without refilling remaining_fraction.
         next_reset = "2030-01-09T06:09:09Z"
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": next_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
-        mid = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.check(0.90, 1.0, next_reset, times=1)
+        mid = self.saved()
         self.assertEqual(mid["quotas"]["Gemini"]["reset"], RESET)
         self.assertAlmostEqual(mid["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
 
         # After RESET_RACE_GRACE with no refill, adopt the postponed reset_time without wiping shares.
         self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 1000))
         self.check(times=1)
-        adopted = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        adopted = self.saved()
         self.assertEqual(adopted["quotas"]["Gemini"]["reset"], next_reset)
         self.assertAlmostEqual(adopted["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
         self.assertAlmostEqual(adopted["quotas"]["Gemini"]["unknown"], 0.0, places=6)
@@ -2975,26 +2982,17 @@ class FamilyLimitTest(unittest.TestCase):
         # 2. Even if the bot sleeps after noticing a mid-week postponement until past the old deadline, it must not wipe.
         self.end_week(-7200)  # Old deadline is 2 hours in the future when postponement is first seen.
         later_reset = "2030-01-16T06:09:09Z"
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": later_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
+        self.check(0.90, 1.0, later_reset, times=1)
         self.end_week(60)  # Old deadline has now passed while Mac was asleep.
         self.state(lambda s: s["quotas"]["Gemini"]["pending_reset"].__setitem__(0, time.time() - 8000))
         self.check(times=1)
-        after_old = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        after_old = self.saved()
         self.assertEqual(after_old["quotas"]["Gemini"]["reset"], later_reset)
         self.assertAlmostEqual(after_old["people"][sam_code]["used"]["Gemini"], 0.10, places=6)
 
         # A subsequent refill to 100% still clears shares via gift_full_reset.
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": later_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=1)
-        refilled = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(refilled["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+        self.check(1.0, 1.0, later_reset, times=1)
+        self.assertAlmostEqual(self.saved()["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
 
     def test_early_reset_attributes_gap_between_readings(self):
         self.start_bot()
@@ -3010,42 +3008,27 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(180)
         self.report(1, [1, "gemini-4-pro", 2, 1000000, 0, 0, "in_gap"])
         next_reset = "2030-01-09T06:09:09Z"
-        (self.home / "usage.json").write_text(json.dumps({"command": {"data": {"groups": [
-            {"buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.95, "reset_time": next_reset}]},
-            {"buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": RESET}]},
-        ]}}}))
-        self.check(times=5)
+        self.check(0.95, 1.0, next_reset, times=5)
         self.later(4000)
         self.check(times=1)
-        done = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        done = self.saved()
         self.assertEqual(done["quotas"]["Gemini"]["reset"], next_reset)
         self.assertAlmostEqual(done["people"][sam_code]["used"]["Gemini"], 0.05, places=6)
         self.assertAlmostEqual(done["quotas"]["Gemini"]["unknown"], 0.0, places=6)
 
-    def env_without_relay(self, home: Path | None = None):
-        env = {**self.env(), "HOME": str(home or self.home)}
-        env.pop("FAMILY_LIMIT_RELAY", None)
-        return env
-
-    def run_python_own_relay(self, *args, typed="", home: Path | None = None):
-        result = subprocess.run([sys.executable, *args], env=self.env_without_relay(home), input=typed, cwd=PROJECT,
-                                capture_output=True, text=True)
-        self.assertNotIn("Traceback", result.stderr)
-        return result
-
     def test_setup_claims_relay(self):
+        own_env = self.own_env()
         # 1. Invalid relay URL is rejected without saving bot.json.
-        bad = self.run_python_own_relay("family_limit.py", "setup", typed="7:new\nnot-a-valid-url\n")
+        bad = self.run_python("family_limit.py", "setup", typed="7:new\nnot-a-valid-url\n", env=own_env)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("Relay URL must start with https://", bad.stderr)
         self.assertFalse((self.folder / "bot.json").exists())
 
         # 2. First setup claims the fresh own_relay instance and stores url + generated secret in bot.json (0600).
-        ok = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{self.own_relay_url}\n")
+        ok = self.run_python("family_limit.py", "setup", typed=f"7:new\n{self.own_relay_url}\n", env=own_env)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("The family bot is running", ok.stdout)
-        bot = json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))
-        relay_cfg = bot["relay"]
+        relay_cfg = self.saved("bot.json")["relay"]
         self.assertEqual(relay_cfg["url"], self.own_relay_url)
         self.assertGreaterEqual(len(relay_cfg["token"]), 32)
         self.assertNotIn(relay_cfg["token"], ok.stdout + ok.stderr, "secret token never printed")
@@ -3055,17 +3038,12 @@ class FamilyLimitTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as unauth:
             urllib.request.urlopen(f"{self.own_relay_url}/probe/json?poll=1&since=all", timeout=5)
         self.assertEqual(unauth.exception.code, 401)
-        authed_req = urllib.request.Request(
-            f"{self.own_relay_url}/probe/json?poll=1&since=all",
-            headers={"Authorization": f"Bearer {relay_cfg['token']}"},
-        )
-        with urllib.request.urlopen(authed_req, timeout=5) as resp:
-            self.assertEqual(resp.status, 200)
+        self.assertEqual(self.own_poll("probe"), [])
 
         # 3. Re-running setup on the same Mac preserves the existing relay config without re-claiming.
-        again = self.run_python_own_relay("family_limit.py", "setup", typed="")
+        again = self.run_python("family_limit.py", "setup", typed="", env=own_env)
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))["relay"], relay_cfg)
+        self.assertEqual(self.saved("bot.json")["relay"], relay_cfg)
 
         # 4. Another machine attempting to claim an already-claimed relay gets "This relay is already claimed."
         other_dir = tempfile.TemporaryDirectory()
@@ -3073,28 +3051,20 @@ class FamilyLimitTest(unittest.TestCase):
         other_home = Path(other_dir.name).resolve()
         (other_home / ".hermes/profiles/family-agent").mkdir(parents=True)
         (other_home / ".hermes/.env").write_text('export TELEGRAM_BOT_TOKEN=8:own\nTELEGRAM_ALLOWED_USERS="9"\n')
-        dup = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{self.own_relay_url}\n", home=other_home)
+        other_env = self.own_env(other_home)
+        dup = self.run_python("family_limit.py", "setup", typed=f"7:new\n{self.own_relay_url}\n", env=other_env)
         self.assertNotEqual(dup.returncode, 0)
         self.assertIn("This relay is already claimed.", dup.stderr)
         self.assertFalse((other_home / ".hermes/profiles/family-agent/family-limit/bot.json").exists())
 
         # 5. A relay deployed with CLAIM_SECRET rejects missing/wrong secrets without claiming, and accepts URL#secret.
-        guarded = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret="deploySecret42")
-        threading.Thread(target=guarded.serve_forever, daemon=True).start()
-        self.addCleanup(guarded.server_close)
-        self.addCleanup(guarded.shutdown)
-        guarded_url = f"http://127.0.0.1:{guarded.server_address[1]}"
+        guarded_url = serve(self, relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret="deploySecret42"))
+        for bad_input in (f"7:new\n{guarded_url}\n", f"7:new\n{guarded_url}#wrong\n"):
+            res = self.run_python("family_limit.py", "setup", typed=bad_input, env=other_env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("claim secret is wrong", res.stderr)
 
-        no_sec = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{guarded_url}\n", home=other_home)
-        self.assertNotEqual(no_sec.returncode, 0)
-        self.assertIn("claim secret is wrong", no_sec.stderr)
-        bad_sec = self.run_python_own_relay("family_limit.py", "setup", typed=f"7:new\n{guarded_url}#wrong\n", home=other_home)
-        self.assertNotEqual(bad_sec.returncode, 0)
-        self.assertIn("claim secret is wrong", bad_sec.stderr)
-
-        good_sec = self.run_python_own_relay(
-            "family_limit.py", "setup", typed=f"7:new\n{guarded_url}#deploySecret42\n", home=other_home
-        )
+        good_sec = self.run_python("family_limit.py", "setup", typed=f"7:new\n{guarded_url}#deploySecret42\n", env=other_env)
         self.assertEqual(good_sec.returncode, 0, good_sec.stderr)
         other_bot = json.loads((other_home / ".hermes/profiles/family-agent/family-limit/bot.json").read_text(encoding="utf-8"))
         self.assertEqual(other_bot["relay"]["url"], guarded_url, "fragment secret is not stored in relay URL")
@@ -3108,23 +3078,8 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(5)
         sam_code, kim_code = self.code(1), self.code(2)
 
-        home = self.sam = self.home / "sam"
-        self.hooks = home / ".gemini/config/hooks.json"
-        self.hooks.parent.mkdir(parents=True)
-        self.hooks.write_text("{}")
-        self.program = home / "family-counter.js"
-        # Simulate pre-own-relay counter (const RELAY = null; pointing at self.web).
         self.assertIn("const RELAY = null;", self.web.files[1])
-        self.program.write_text(self.web.files[1], encoding="utf-8")
-        (home / "bin").mkdir()
-        (home / "bin/node").symlink_to(shutil.which("node"))
-        (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
-        (home / "bin/launchctl").chmod(0o755)
-        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "150",
-                        "FAMILY_COUNTER_IDLE_MS": "0"}
-        self.assertIn("Done. Restart Antigravity", self.node(self.program))
-        self.installed = home / ".family-counter/family-counter.js"
-        (home / ".family-counter/since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
+        home = self.computer(since=True, FAMILY_COUNTER_BATCH_MS="150")
 
         # Sam reports work on fake ntfy; Kim also reports from laptop "kimcomp1" on fake ntfy.
         chat1 = home / "c1.jsonl"
@@ -3132,12 +3087,8 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.hook("PostInvocation", chat1, conversationId="c1"), {})
         self.assertEqual(self.hook("Stop", chat1, conversationId="c1"), {})
         self.wait_for(1)
-        self.web.relayed.append({
-            "id": f"m{len(self.web.relayed)}", "time": int(time.time()), "event": "message",
-            "topic": kim_code,
-            "message": json.dumps({"computer": "kimcomp1", "system": "Mac", "version": 100, "state": "ok",
-                                   "use": [[0, "gemini-4-pro", 1, 100000, 0, 500, "kimrow01"]]}),
-        })
+        self.report(2, [0, "gemini-4-pro", 1, 100000, 0, 500, "kimrow01"],
+                    computer="kimcomp1", system="Mac", version=100, state="ok")
         self.check(times=1)
         self.web.sent.clear()
 
@@ -3146,29 +3097,11 @@ class FamilyLimitTest(unittest.TestCase):
         service1.wait()
         self.web.updates.clear()
         self.web.sent.clear()
-        setup_res = self.run_python_own_relay("family_limit.py", "setup", typed=f"{self.own_relay_url}\n")
+        own_env = self.own_env()
+        setup_res = self.run_python("family_limit.py", "setup", typed=f"{self.own_relay_url}\n", env=own_env)
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
-        bot_cfg = json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))
-        relay_tok = bot_cfg["relay"]["token"]
-
-        service2 = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
-                                    env=self.env_without_relay(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.addCleanup(service2.stdout.close)
-        self.addCleanup(service2.wait)
-        self.addCleanup(service2.kill)
-
-        def check_own(*quota, times=1):
-            if quota:
-                self.quota(*quota)
-            self.run_python_own_relay("-c", f"import family_limit\nfor _ in range({times}): family_limit.check()")
-
-        def own_poll(topic: str, since: str = "all") -> list[dict]:
-            req = urllib.request.Request(
-                f"{self.own_relay_url}/{topic}/json?poll=1&since={since}",
-                headers={"Authorization": f"Bearer {relay_tok}"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return [json.loads(line) for line in resp.read().decode("utf-8").splitlines() if line.strip()]
+        bot_cfg = self.saved("bot.json")
+        self.serve_bot(own_env)
 
         # Startup check of service2 on own_relay: starts move for Sam & Kim AND asks owner to approve the new relay-embedded counter!
         prompt_msgs = self.answers(1)
@@ -3181,29 +3114,24 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("not yet", usage_mid0)
 
         # 3. Pause mirroring during migration: Sam hits 100% of Sam's 2 Pros (10% of plan) while unmoved.
-        self.web.relayed.append({
-            "id": f"m{len(self.web.relayed)}", "time": int(time.time()), "event": "message",
-            "topic": sam_code,
-            "message": json.dumps({"computer": json.loads((home / ".family-counter/reported").read_text())["computer"],
-                                   "system": "Linux", "version": 100, "state": "ok",
-                                   "use": [[0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"]]}),
-        })
-        check_own(0.85, 1.0, times=5)
+        sam_comp = json.loads((home / ".family-counter/reported").read_text())["computer"]
+        self.report(1, [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"],
+                    computer=sam_comp, system="Linux", version=100, state="ok")
+        self.check(0.85, 1.0, times=5, env=own_env)
         self.later(1000)
-        check_own(0.85, 1.0, times=1)
+        self.check(0.85, 1.0, times=1, env=own_env)
         self.web.sent.clear()
         # Both own_relay AND legacy ntfy received Sam's pause!
-        own_pauses = own_poll(f"{sam_code}-pause", since="latest")
+        own_pauses = self.own_poll(f"{sam_code}-pause", since="latest")
         self.assertEqual(len(own_pauses), 1)
         self.assertIn("gemini", json.loads(own_pauses[0]["message"]))
         self.assertIn("gemini", self.pause(1))
 
         # 4. Owner approves the signed release -> bot offers it on BOTH own_relay and legacy ntfy.
-        self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
-            "id": "rel1", "from": {"id": OWNER}, "data": self.web.buttons[-1]["callback_data"]}})
+        self.press(query_id="rel1")
         self.assertIn("The new counter is out", self.answers(1)[0][1])
-        check_own(times=1)
-        self.assertGreater(len(own_poll(bot_cfg["updates"])), 0)
+        self.check(times=1, env=own_env)
+        self.assertGreater(len(self.own_poll(bot_cfg["updates"])), 0)
         self.assertTrue(any(m["topic"] == bot_cfg["updates"] for m in self.web.relayed))
 
         # 5. Sam's counter runs check -> downloads signed update from ntfy, verifies signature + works() against own_relay,
@@ -3211,11 +3139,10 @@ class FamilyLimitTest(unittest.TestCase):
         ntfy_sam_before = len([m for m in self.web.relayed if m["topic"] == sam_code])
         self.node(self.installed, "check")
         end = time.time() + 8
-        while not own_poll(sam_code) and time.time() < end:
+        while not self.own_poll(sam_code) and time.time() < end:
             time.sleep(0.05)
-        self.assertGreater(len(own_poll(sam_code)), 0, "updated counter immediately reports to own_relay")
-        upgraded_src = self.installed.read_text(encoding="utf-8")
-        self.assertIn(f'"base": "{self.own_relay_url}"', upgraded_src)
+        self.assertGreater(len(self.own_poll(sam_code)), 0, "updated counter immediately reports to own_relay")
+        self.assertIn(f'"base": "{self.own_relay_url}"', self.installed.read_text(encoding="utf-8"))
 
         # Sam does new work after moving -> goes ONLY to own_relay, never ntfy!
         chat2 = home / "c2.jsonl"
@@ -3223,106 +3150,82 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.hook("PostInvocation", chat2, conversationId="c2"), {})
         self.assertEqual(self.hook("Stop", chat2, conversationId="c2"), {})
         end = time.time() + 8
-        while not any(r[3] == 300000 for m in own_poll(sam_code) for r in json.loads(m["message"])["use"]) and time.time() < end:
+        while not any(r[3] == 300000 for m in self.own_poll(sam_code) for r in json.loads(m["message"])["use"]) and time.time() < end:
             time.sleep(0.05)
         self.assertEqual(len([m for m in self.web.relayed if m["topic"] == sam_code]), ntfy_sam_before,
                          "moved counter never posts to ntfy.sh again")
 
         # Next bot check sees Sam moved (1 of 2), queues Sam for final ntfy drain read, while Kim is still unmoved.
-        check_own(times=1)
+        self.check(times=1, env=own_env)
         self.web.sent.clear()
         self.say(OWNER, "/usage")
-        usage_mid1 = self.answers(1)[0][1]
-        self.assertIn("Moving to the new relay: 1 of 2 computers moved (Kim's Mac not yet).", usage_mid1)
+        self.assertIn("Moving to the new relay: 1 of 2 computers moved (Kim's Mac not yet).", self.answers(1)[0][1])
 
         # Simulate one in-flight straggler row + one duplicate row ID ("sampause") landing on ntfy for Sam before final drain!
-        self.web.relayed.append({
-            "id": f"m{len(self.web.relayed)}", "time": int(time.time()), "event": "message",
-            "topic": sam_code,
-            "message": json.dumps({"computer": json.loads((home / ".family-counter/reported").read_text())["computer"],
-                                   "system": "Linux", "version": 100, "state": "ok",
-                                   "use": [[0, "gemini-4-pro", 1, 100000, 0, 500, "strag001"],
-                                           [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"]]}),
-        })
+        self.report(1, [0, "gemini-4-pro", 1, 100000, 0, 500, "strag001"],
+                    [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"],
+                    computer=sam_comp, system="Linux", version=100, state="ok")
 
         # Kim's laptop now moves and reports on own_relay.
-        kim_post = urllib.request.Request(
-            f"{self.own_relay_url}/{kim_code}",
-            data=json.dumps({"computer": "kimcomp1", "system": "Mac", "version": 9999999999, "state": "ok",
-                             "use": [[0, "gemini-4-pro", 1, 50000, 0, 250, "kimrow02"]]}).encode("utf-8"),
-            headers={"Authorization": f"Bearer {relay_tok}", "Content-Type": "text/plain"},
-            method="POST",
-        )
-        urllib.request.urlopen(kim_post, timeout=5).close()
+        self.own_post(kim_code, {"computer": "kimcomp1", "system": "Mac", "version": 9999999999, "state": "ok",
+                                 "use": [[0, "gemini-4-pro", 1, 50000, 0, 250, "kimrow02"]]})
 
         # Round N+1 drains Sam's final ntfy straggler and moves Kim to final_read; Round N+2 drains Kim and deletes use["move"]!
-        check_own(times=1)
-        check_own(times=1)
-        use_done = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        self.check(times=2, env=own_env)
+        use_done = self.saved()
         self.assertNotIn("move", use_done, "migration state removed once final reads complete")
 
         # Verify zero further ntfy.sh requests after cutover!
-        ntfy_gets_after = self.web.ntfy_gets
-        ntfy_posts_after = len(self.web.relayed)
-        check_own(times=2)
+        ntfy_gets_after, ntfy_posts_after = self.web.ntfy_gets, len(self.web.relayed)
+        self.check(times=2, env=own_env)
         self.assertEqual(self.web.ntfy_gets, ntfy_gets_after, "bot never polls ntfy.sh again after move finishes")
         self.assertEqual(len(self.web.relayed), ntfy_posts_after, "bot never posts to ntfy.sh again after move finishes")
 
         self.web.sent.clear()
         self.say(OWNER, "/usage")
-        usage_final = self.answers(1)[0][1]
-        self.assertNotIn("Moving to the new relay", usage_final)
+        self.assertNotIn("Moving to the new relay", self.answers(1)[0][1])
 
         # Verify exact token totals (zero lost rows across cutover, zero double-counted rows):
         # Sam: 200k (c1 on ntfy) + 1800k (sampause once, deduped!) + 300k (c2 on own_relay) + 100k (strag001 on ntfy) = 2,400,000!
         # Kim: 100k (kimrow01 on ntfy) + 50k (kimrow02 on own_relay) = 150,000!
-        sam_gem = use_done["people"][sam_code]["tokens"]["Gemini"]["gemini-4-pro"]
-        kim_gem = use_done["people"][kim_code]["tokens"]["Gemini"]["gemini-4-pro"]
-        self.assertEqual(sam_gem[1], 2_400_000)
-        self.assertEqual(kim_gem[1], 150_000)
+        self.assertEqual(use_done["people"][sam_code]["tokens"]["Gemini"]["gemini-4-pro"][1], 2_400_000)
+        self.assertEqual(use_done["people"][kim_code]["tokens"]["Gemini"]["gemini-4-pro"][1], 150_000)
+
+        # 6. Move again from authenticated own_relay to a second authenticated relay2 (verifies move["token"] auth).
+        relay2_url = serve(self, relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore()))
+        (self.folder / "bot.json").write_text(json.dumps({k: v for k, v in self.saved("bot.json").items() if k != "relay"}))
+        self.assertEqual(self.run_python("family_limit.py", "setup", typed=f"{relay2_url}\n", env=own_env).returncode, 0)
+        self.check(times=1, env=own_env)
+        self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
+        self.assertEqual(len(self.own_poll(f"{sam_code}-pause", since="latest")), 1, "pause mirrored to relay2")
+        self.press(query_id="rel2")
+        self.assertIn("The new counter is out", self.answers(1)[0][1])
+        self.check(times=1, env=own_env)
+        self.node(self.installed, "check")
+        end = time.time() + 8
+        while not self.own_poll(sam_code) and time.time() < end:
+            time.sleep(0.05)
+        self.assertIn(f'"base": "{relay2_url}"', self.installed.read_text(encoding="utf-8"))
+        self.own_post(kim_code, {"computer": "kimcomp1", "system": "Mac", "version": 10000000001, "state": "ok", "use": []})
+        self.check(times=2, env=own_env)
+        self.assertNotIn("move", self.saved(), "authenticated-to-authenticated relay move finishes cleanly")
 
     def test_counter_own_relay_send_limits(self):
         # Claim own_relay and install a counter directly configured with RELAY = {"base", "token"}.
-        self.assertEqual(self.run_python_own_relay("family_limit.py", "setup",
-                                                   typed=f"7:new\n{self.own_relay_url}\n").returncode, 0)
-        service = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
-                                   env=self.env_without_relay(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.addCleanup(service.stdout.close)
-        self.addCleanup(service.wait)
-        self.addCleanup(service.kill)
+        own_env = self.own_env()
+        self.assertEqual(self.run_python("family_limit.py", "setup",
+                                         typed=f"7:new\n{self.own_relay_url}\n", env=own_env).returncode, 0)
+        self.serve_bot(own_env)
         self.answers(1)
         self.add("Sam", 2, 1)
         sam_code = self.code(1)
-        bot_cfg = json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))
-        relay_tok = bot_cfg["relay"]["token"]
 
-        home = self.sam = self.home / "sam_own"
-        self.hooks = home / ".gemini/config/hooks.json"
-        self.hooks.parent.mkdir(parents=True)
-        self.hooks.write_text("{}")
-        self.program = home / "family-counter.js"
         self.assertIn(f'"base": "{self.own_relay_url}"', self.web.files[1])
-        self.program.write_text(self.web.files[1], encoding="utf-8")
-        (home / "bin").mkdir()
-        (home / "bin/node").symlink_to(shutil.which("node"))
-        (home / "bin/launchctl").write_text("#!/bin/sh\nexit 0\n")
-        (home / "bin/launchctl").chmod(0o755)
-        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin",
-                        "FAMILY_COUNTER_BATCH_MS": "15000", "FAMILY_COUNTER_FLUSH_MS": "50",
-                        "FAMILY_COUNTER_IDLE_MS": "0"}
-        self.assertIn("Done. Restart Antigravity", self.node(self.program))
-        self.installed = home / ".family-counter/family-counter.js"
+        home = self.computer("sam_own", since=True, FAMILY_COUNTER_BATCH_MS="15000", FAMILY_COUNTER_FLUSH_MS="50")
         fc = home / ".family-counter"
-        (fc / "since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
 
         def own_rows():
-            req = urllib.request.Request(
-                f"{self.own_relay_url}/{sam_code}/json?poll=1&since=all",
-                headers={"Authorization": f"Bearer {relay_tok}"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                msgs = [json.loads(line) for line in resp.read().decode("utf-8").splitlines() if line.strip()]
-            return [row for m in msgs for row in json.loads(m["message"])["use"]]
+            return [row for m in self.own_poll(sam_code) for row in json.loads(m["message"])["use"]]
 
         # Even after 250 sends today (above ntfy's 180/220 slowdown), own_relay still flushes fast (< 3.5s, not 600s)!
         today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -3342,13 +3245,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         # Post two pause updates (paused then unpaused) on own_relay -> getPause(since=latest) picks up the newest cleanly!
         for payload in ({"gemini": {"until": int(time.time()) + 3600}}, {}):
-            req = urllib.request.Request(
-                f"{self.own_relay_url}/{sam_code}-pause",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Authorization": f"Bearer {relay_tok}", "Content-Type": "text/plain"},
-                method="POST",
-            )
-            urllib.request.urlopen(req, timeout=5).close()
+            self.own_post(f"{sam_code}-pause", payload)
         (fc / "pause.json").write_text(json.dumps({"gemini": {"until": int(time.time()) + 3600}}), encoding="utf-8")
         self.assertEqual(self.hook("PreInvocation", chat, conversationId="own2"), {}, "latest {} pause lifts local pause")
 
@@ -3360,21 +3257,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.updates.clear()
         self.web.sent.clear()
 
-        setup_res = self.run_python_own_relay("family_limit.py", "setup", typed=f"{self.own_relay_url}\n")
+        own_env = self.own_env()
+        setup_res = self.run_python("family_limit.py", "setup", typed=f"{self.own_relay_url}\n", env=own_env)
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
-        bot_cfg = json.loads((self.folder / "bot.json").read_text(encoding="utf-8"))
-        relay_tok = bot_cfg["relay"]["token"]
-
-        service2 = subprocess.Popen([sys.executable, str(self.folder / "family_limit.py"), "serve"],
-                                    env=self.env_without_relay(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.addCleanup(service2.stdout.close)
-        self.addCleanup(service2.wait)
-        self.addCleanup(service2.kill)
-
-        def check_own(*quota, times=1):
-            if quota:
-                self.quota(*quota)
-            self.run_python_own_relay("-c", f"import family_limit\nfor _ in range({times}): family_limit.check()")
+        self.serve_bot(own_env)
 
         # Startup check asks owner to approve the new relay-embedded counter; owner has NOT approved yet.
         self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
@@ -3385,22 +3271,7 @@ class FamilyLimitTest(unittest.TestCase):
         pat_code = self.code(1)
         self.assertIn("const RELAY = null;", self.web.files[1])
         self.assertIn(f"http://127.0.0.1:{self.web.server_port}/{pat_code}", self.web.files[1])
-
-        home = self.sam = self.home / "pat"
-        self.hooks = home / ".gemini/config/hooks.json"
-        self.hooks.parent.mkdir(parents=True)
-        self.hooks.write_text("{}")
-        self.program = home / "family-counter.js"
-        self.program.write_text(self.web.files[1], encoding="utf-8")
-        (home / "bin").mkdir()
-        (home / "bin/node").symlink_to(shutil.which("node"))
-        (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
-        (home / "bin/launchctl").chmod(0o755)
-        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "150",
-                        "FAMILY_COUNTER_IDLE_MS": "0"}
-        self.assertIn("Done. Restart Antigravity", self.node(self.program))
-        self.installed = home / ".family-counter/family-counter.js"
-        (home / ".family-counter/since").write_text(str(int((time.time() - 60) * 1000)), encoding="utf-8")
+        home = self.computer("pat", since=True, FAMILY_COUNTER_BATCH_MS="150")
 
         # Pat works while still on the legacy relay -> usage must be polled and attributed to Pat (zero Unknown!).
         chat = home / "pat1.jsonl"
@@ -3409,38 +3280,27 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.hook("Stop", chat, conversationId="pat1"), {})
         self.wait_for(1)
 
-        check_own(0.90, 1.0, times=5)
+        self.check(0.90, 1.0, times=5, env=own_env)
         self.later(4000)
-        check_own(0.90, 1.0, times=1)
+        self.check(0.90, 1.0, times=1, env=own_env)
         self.web.sent.clear()
-        mid_use = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
+        mid_use = self.saved()
         self.assertAlmostEqual(mid_use["people"][pat_code]["used"]["Gemini"], 0.10, places=6)
         self.assertAlmostEqual(mid_use["quotas"]["Gemini"]["unknown"], 0.0, places=6)
 
         # Now owner approves the release -> offered on legacy relay -> Pat's counter updates and moves to own_relay.
-        self.web.updates.append({"update_id": len(self.web.updates) + 1, "callback_query": {
-            "id": "rel_pat", "from": {"id": OWNER}, "data": self.web.buttons[-1]["callback_data"]}})
+        self.press(query_id="rel_pat")
         self.assertIn("The new counter is out", self.answers(1)[0][1])
-        check_own(times=1)
+        self.check(times=1, env=own_env)
         self.node(self.installed, "check")
 
-        def own_poll(topic: str) -> list[dict]:
-            req = urllib.request.Request(
-                f"{self.own_relay_url}/{topic}/json?poll=1&since=all",
-                headers={"Authorization": f"Bearer {relay_tok}"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return [json.loads(line) for line in resp.read().decode("utf-8").splitlines() if line.strip()]
-
         end = time.time() + 8
-        while not own_poll(pat_code) and time.time() < end:
+        while not self.own_poll(pat_code) and time.time() < end:
             time.sleep(0.05)
-        self.assertGreater(len(own_poll(pat_code)), 0)
+        self.assertGreater(len(self.own_poll(pat_code)), 0)
 
-        check_own(times=1)
-        check_own(times=1)
-        done_use = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
-        self.assertNotIn("move", done_use)
+        self.check(times=2, env=own_env)
+        self.assertNotIn("move", self.saved())
 
     def test_check_releases_use_lock_during_network_io(self):
         self.start_bot()
@@ -3510,8 +3370,7 @@ print("LOCK_OK")
 """
         res = self.run_python("-c", script)
         self.assertIn("LOCK_OK", res.stdout, res.stderr)
-        after = json.loads((self.folder / "use.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(after["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
+        self.assertAlmostEqual(self.saved()["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
         self.assertEqual(self.pause(1), {}, "stale pause clobber self-healed to unpaused {}")
 
 

@@ -6,6 +6,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -15,9 +16,16 @@ if str(PROJECT) not in sys.path:
 from relay import main as relay_main  # noqa: E402
 
 
+def serve(test, server):
+    """Runs a test HTTP server until the test ends, and returns its base URL."""
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
 class FakeSnap:
-    def __init__(self, doc_id: str, data: dict | None):
-        self.id = doc_id
+    def __init__(self, data: dict | None):
         self._data = dict(data) if data is not None else None
         self.exists = data is not None
 
@@ -26,43 +34,32 @@ class FakeSnap:
 
 
 class FakeQuery:
-    def __init__(self, docs: list[tuple[str, dict]]):
+    def __init__(self, docs: list[dict]):
         self._docs = docs
 
-    def where(self, field=None, op=None, value=None, *, filter=None):
-        if filter is not None:
-            field, op, value = filter.field_path, filter.op_string, filter.value
-        assert op == ">="
-        return FakeQuery([(doc_id, d) for doc_id, d in self._docs if d.get(field, 0) >= value])
+    def where(self, *, filter):
+        assert filter.op_string == ">=" and -2**63 <= filter.value < 2**63
+        return FakeQuery([d for d in self._docs if d.get(filter.field_path, 0) >= filter.value])
 
     def order_by(self, field: str, direction: str = "ASCENDING"):
-        rev = direction == "DESCENDING"
-        return FakeQuery(sorted(self._docs, key=lambda item: item[1].get(field, 0), reverse=rev))
+        return FakeQuery(sorted(self._docs, key=lambda d: d.get(field, 0), reverse=direction == "DESCENDING"))
 
     def limit(self, count: int):
         return FakeQuery(self._docs[:count])
 
     def stream(self):
-        return [FakeSnap(doc_id, d) for doc_id, d in self._docs]
+        return [FakeSnap(d) for d in self._docs]
 
 
 class FakeDocRef:
     def __init__(self, store: dict, path: str):
-        self._store = store
-        self._path = path
-        self.id = path.rsplit("/", 1)[-1]
+        self._store, self._path = store, path
 
     def get(self, transaction=None):
-        return FakeSnap(self.id, self._store.get(self._path))
+        return FakeSnap(self._store.get(self._path))
 
     def set(self, data: dict):
         self._store[self._path] = dict(data)
-
-    def update(self, fields: dict):
-        self._store.setdefault(self._path, {}).update(fields)
-
-    def delete(self):
-        self._store.pop(self._path, None)
 
     def collection(self, name: str):
         return FakeColRef(self._store, f"{self._path}/{name}")
@@ -70,71 +67,32 @@ class FakeDocRef:
 
 class FakeColRef:
     def __init__(self, store: dict, prefix: str):
-        self._store = store
-        self._prefix = prefix
+        self._store, self._prefix = store, prefix
 
     def document(self, doc_id: str):
         return FakeDocRef(self._store, f"{self._prefix}/{doc_id}")
 
-    def _direct_docs(self) -> list[tuple[str, dict]]:
+    def where(self, **kwargs):
         head = self._prefix + "/"
-        out = []
-        for key, val in list(self._store.items()):
-            if key.startswith(head):
-                rest = key[len(head):]
-                if "/" not in rest:
-                    out.append((rest, val))
-        return out
-
-    def where(self, *args, **kwargs):
-        return FakeQuery(self._direct_docs()).where(*args, **kwargs)
-
-    def list_documents(self):
-        head = self._prefix + "/"
-        seen = set()
-        refs = []
-        for key in list(self._store):
-            if key.startswith(head):
-                doc_id = key[len(head):].split("/", 1)[0]
-                if doc_id not in seen:
-                    seen.add(doc_id)
-                    refs.append(FakeDocRef(self._store, f"{self._prefix}/{doc_id}"))
-        return refs
+        docs = [v for k, v in self._store.items() if k.startswith(head) and "/" not in k[len(head):]]
+        return FakeQuery(docs).where(**kwargs)
 
 
 class FakeTransaction:
     def __init__(self, lock: threading.Lock):
-        self._lock = lock
+        self.lock = lock
 
     def set(self, ref: FakeDocRef, data: dict):
         ref.set(data)
 
-    def update(self, ref: FakeDocRef, data: dict):
-        ref.update(data)
-
-
-class FakeFirestoreModule:
-    class Query:
-        ASCENDING = "ASCENDING"
-        DESCENDING = "DESCENDING"
-
-    @staticmethod
-    def transactional(fn):
-        def wrapped(tx: FakeTransaction):
-            with tx._lock:
-                return fn(tx)
-        return wrapped
-
 
 class FakeFieldFilter:
     def __init__(self, field_path: str, op_string: str, value):
-        self.field_path = field_path
-        self.op_string = op_string
-        self.value = value
+        self.field_path, self.op_string, self.value = field_path, op_string, value
 
 
 class FakeFirestoreClient:
-    def __init__(self):
+    def __init__(self, database=None):
         self.docs: dict[str, dict] = {}
         self._lock = threading.Lock()
 
@@ -145,15 +103,23 @@ class FakeFirestoreClient:
         return FakeTransaction(self._lock)
 
 
+class FakeFirestoreModule:
+    Client = FakeFirestoreClient
+    FieldFilter = FakeFieldFilter
+
+    @staticmethod
+    def transactional(fn):
+        def wrapped(tx: FakeTransaction):
+            with tx.lock:
+                return fn(tx)
+        return wrapped
+
+
 class RelayTest(unittest.TestCase):
     def setUp(self):
         self.now = 1_770_000_000.0
         self.store = relay_main.MemoryStore(clock=lambda: self.now)
-        self.server = relay_main.create_server("127.0.0.1", 0, store=self.store, claim_secret="")
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.base = serve(self, relay_main.create_server(store=self.store))
 
     def req(self, path: str, method: str = "GET", body: bytes | None = None, token: str | None = None,
             headers: dict | None = None, base: str | None = None) -> tuple[int, str]:
@@ -167,12 +133,17 @@ class RelayTest(unittest.TestCase):
         except urllib.error.HTTPError as err:
             return err.code, err.read().decode("utf-8")
 
-    def test_health_requires_no_token_before_and_after_claim(self):
-        code, body = self.req("/_health")
-        self.assertEqual((code, body), (200, "ok\n"))
+    def claim(self, tok: str, base: str | None = None, bearer: str | None = None, **extra) -> int:
+        return self.req("/_claim", "POST", json.dumps({"token": tok, **extra}).encode(), token=bearer, base=base)[0]
 
-        tok = secrets.token_urlsafe(24)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok}).encode())[0], 200)
+    def messages(self, path: str, tok: str) -> list[str]:
+        code, body = self.req(path, token=tok)
+        self.assertEqual(code, 200)
+        return [json.loads(line)["message"] for line in body.splitlines()]
+
+    def test_health_requires_no_token_before_and_after_claim(self):
+        self.assertEqual(self.req("/_health"), (200, "ok\n"))
+        self.assertEqual(self.claim(secrets.token_urlsafe(24)), 200)
         self.assertEqual(self.req("/_health"), (200, "ok\n"))
         self.assertEqual(self.req("/_health", token="wrong-token-123"), (200, "ok\n"))
 
@@ -189,58 +160,42 @@ class RelayTest(unittest.TestCase):
 
         # Concurrent first-claim race: 10 threads try to claim simultaneously; exactly 1 wins (200), 9 get 409.
         tokens = [f"candidate-token-{i:02d}-{secrets.token_hex(4)}" for i in range(10)]
-        results: list[tuple[int, str]] = []
         barrier = threading.Barrier(10)
-        lock = threading.Lock()
 
         def try_claim(candidate: str):
             barrier.wait()
-            status, _ = self.req("/_claim", "POST", json.dumps({"token": candidate}).encode())
-            with lock:
-                results.append((status, candidate))
+            return self.claim(candidate)
 
-        threads = [threading.Thread(target=try_claim, args=(t,)) for t in tokens]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
+        with ThreadPoolExecutor(10) as pool:
+            results = list(pool.map(try_claim, tokens))
+        self.assertEqual(sorted(results), [200] + [409] * 9)
+        tok1 = tokens[results.index(200)]
 
-        winners = [tok for status, tok in results if status == 200]
-        losers = [status for status, _ in results if status != 200]
-        self.assertEqual(len(winners), 1)
-        self.assertEqual(losers, [409] * 9)
-        tok1 = winners[0]
-
-        # Once claimed, any repeat /_claim is rejected with 409 — even with the active member Bearer token.
+        # Once claimed, any repeat /_claim is rejected with 409, even with the active member Bearer token.
         tok2 = secrets.token_urlsafe(24)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode())[0], 409)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token="wrong-old-token")[0], 409)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok2}).encode(), token=tok1)[0], 409)
+        self.assertEqual(self.claim(tok2), 409)
+        self.assertEqual(self.claim(tok2, bearer="wrong-old-token"), 409)
+        self.assertEqual(self.claim(tok2, bearer=tok1), 409)
         self.assertEqual(self.req("/topic1", "POST", b"still-valid", token=tok1)[0], 200)
         self.assertEqual(self.req("/topic1/json?poll=1&since=all", token=tok2)[0], 401)
 
     def test_claim_secret_required(self):
-        srv = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret="deploy-secret-99")
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-
+        base = serve(self, relay_main.create_server(store=relay_main.MemoryStore(), claim_secret="deploy-secret-99"))
         tok = secrets.token_urlsafe(24)
         # Missing or wrong claim secret returns 401 and leaves the relay unclaimed (403 on data endpoints).
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok}).encode(), base=base)[0], 401)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "wrong"}).encode(), base=base)[0], 401)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": 123}).encode(), base=base)[0], 401)
+        self.assertEqual(self.claim(tok, base=base), 401)
+        self.assertEqual(self.claim(tok, base=base, claim="wrong"), 401)
+        self.assertEqual(self.claim(tok, base=base, claim=123), 401)
         self.assertEqual(self.req("/t1/json?poll=1&since=all", token=tok, base=base)[0], 403)
 
         # Correct claim secret succeeds once; second attempt returns 409.
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "deploy-secret-99"}).encode(), base=base)[0], 200)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok, "claim": "deploy-secret-99"}).encode(), base=base)[0], 409)
+        self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 200)
+        self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 409)
         self.assertEqual(self.req("/t1", "POST", b"ok", token=tok, base=base)[0], 200)
 
     def test_publish_and_poll_multi_topic_ndjson_and_since_modes(self):
         tok = secrets.token_urlsafe(24)
-        self.assertEqual(self.req("/_claim", "POST", json.dumps({"token": tok}).encode())[0], 200)
+        self.assertEqual(self.claim(tok), 200)
 
         # Missing, wrong, or non-Bearer auth headers get 401.
         self.assertEqual(self.req("/t1", "POST", b"x")[0], 401)
@@ -267,32 +222,25 @@ class RelayTest(unittest.TestCase):
         # Multi-topic poll (and duplicate topic in URL) returns ordered NDJSON without duplicates.
         code, body = self.req("/t1,t2,t1/json?poll=1&since=12h", token=tok)
         self.assertEqual(code, 200)
-        rows = [json.loads(line) for line in body.splitlines()]
-        self.assertEqual([(r["topic"], r["message"]) for r in rows], [
+        self.assertEqual([(r["topic"], r["message"]) for r in map(json.loads, body.splitlines())], [
             ("t1", '{"use":[[0,"gemini",1,100,0,10]]}'),
             ("t2", "msg-t2"),
             ("t1", "msg-t1-later"),
         ])
 
         # since=<unix_sec> is inclusive.
-        code, body = self.req("/t1,t2/json?poll=1&since=1770003700", token=tok)
-        self.assertEqual(code, 200)
-        self.assertEqual([json.loads(line)["message"] for line in body.splitlines()], ["msg-t2", "msg-t1-later"])
+        self.assertEqual(self.messages("/t1,t2/json?poll=1&since=1770003700", tok), ["msg-t2", "msg-t1-later"])
 
         # since=1h excludes messages strictly older than 1 hour (3601s ago) while keeping recent ones.
         self.now = 1_770_007_301.0
-        code, body = self.req("/t1,t2/json?poll=1&since=1h", token=tok)
-        self.assertEqual(code, 200)
-        self.assertEqual([json.loads(line)["message"] for line in body.splitlines()], ["msg-t1-later"])
+        self.assertEqual(self.messages("/t1,t2/json?poll=1&since=1h", tok), ["msg-t1-later"])
 
         # since=latest returns strictly the newest message even when multiple landed in the same second.
-        code, body = self.req("/t1-pause/json?poll=1&since=latest", token=tok)
-        self.assertEqual(code, 200)
-        self.assertEqual([json.loads(line)["message"] for line in body.splitlines()], ["{}"])
+        self.assertEqual(self.messages("/t1-pause/json?poll=1&since=latest", tok), ["{}"])
 
     def test_twelve_hour_retention_cutoff(self):
         tok = secrets.token_urlsafe(24)
-        self.req("/_claim", "POST", json.dumps({"token": tok}).encode())
+        self.claim(tok)
 
         self.now = 1_770_000_000.0
         self.req("/t1", "POST", b"expired-soon", token=tok)
@@ -301,13 +249,11 @@ class RelayTest(unittest.TestCase):
         self.now += 6 * 3600 + 1  # T0 + 12h + 1s
 
         for query in ("since=all", "since=24h", "since=0", "since=latest"):
-            code, body = self.req(f"/t1/json?poll=1&{query}", token=tok)
-            self.assertEqual(code, 200)
-            self.assertEqual([json.loads(line)["message"] for line in body.splitlines()], ["still-fresh"])
+            self.assertEqual(self.messages(f"/t1/json?poll=1&{query}", tok), ["still-fresh"])
 
     def test_topic_validation_body_size_limits_and_poll_validation(self):
         tok = secrets.token_urlsafe(24)
-        self.req("/_claim", "POST", json.dumps({"token": tok}).encode())
+        self.claim(tok)
 
         # Reserved / malformed topics and removed /_cleanup endpoint.
         for bad_path in ("/_health", "/bad..dot", "/" + "a" * 65, "/bad$char"):
@@ -316,12 +262,10 @@ class RelayTest(unittest.TestCase):
 
         many = ",".join(f"t{i}" for i in range(31))
         self.assertEqual(self.req(f"/{many}/json?poll=1&since=all", token=tok)[0], 400)
-        self.assertEqual(self.req("/_health/json?poll=1&since=all", token=tok)[0], 400)
-        self.assertEqual(self.req("/_claim/json?poll=1&since=all", token=tok)[0], 400)
-        self.assertEqual(self.req("/t1/json?poll=0&since=all", token=tok)[0], 400)
-        self.assertEqual(self.req("/t1/json?poll=1&since=bogus", token=tok)[0], 400)
-        self.assertEqual(self.req("/t1/json?poll=1&since=1234567890123", token=tok)[0], 400)
-        self.assertEqual(self.req("/t1/json?poll=1&since=1000000h", token=tok)[0], 400)
+        for query in ("/_health/json?poll=1&since=all", "/_claim/json?poll=1&since=all", "/t1/json?poll=0&since=all",
+                      "/t1/json?poll=1&since=bogus", "/t1/json?poll=1&since=9999999999", "/t1/json?poll=1&since=99999999999",
+                      "/t1/json?poll=1&since=1234567890123", "/t1/json?poll=1&since=1000000h"):
+            self.assertEqual(self.req(query, token=tok)[0], 400, query)
 
         # 4096 bytes accepted; 4097 bytes rejected with 413; base64url topic starting with '_' accepted.
         self.assertEqual(self.req("/t1", "POST", b"a" * 4096, token=tok)[0], 200)
@@ -331,25 +275,21 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.req(f"/{underscore_topic}/json?poll=1&since=latest", token=tok)[0], 200)
 
     def test_firestore_store_logic_with_fake_client(self):
-        fs_store = object.__new__(relay_main.FirestoreStore)
-        fs_store._firestore = FakeFirestoreModule
-        fs_store._field_filter = FakeFieldFilter
-        fs_store._client = FakeFirestoreClient()
-        fs_store._prefix = "smoke_"
-        fs_store._clock = lambda: self.now
-        fs_store._retention = relay_main.RETENTION_SECONDS
-        fs_store._lock = threading.Lock()
-        fs_store._last_ns = 0
-        fs_store._cached_hash = None
-        fs_store._cached_at = 0.0
+        fs_store = relay_main.FirestoreStore(FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now)
+        reads = []
+        config = fs_store._config
+        fs_store._config = lambda: reads.append(1) or config()
 
         h1 = relay_main.sha256_hex("token-one-12345")
         h2 = relay_main.sha256_hex("token-two-67890")
         self.assertEqual(fs_store.verify_token(h1), "unclaimed")
-        self.assertEqual(fs_store.claim(h1), "claimed")
-        self.assertEqual(fs_store.claim(h2), "already_claimed")
+        self.assertTrue(fs_store.claim(h1))
+        self.assertFalse(fs_store.claim(h2))
         self.assertEqual(fs_store.verify_token(h1), "ok")
-        self.assertEqual(fs_store.verify_token(h2), "unauthorized")
+        reads.clear()
+        for _ in range(20):  # Wrong tokens from the internet must not cost a Firestore read each.
+            self.assertEqual(fs_store.verify_token(h2), "unauthorized")
+        self.assertEqual(reads, [])
 
         fs_store.publish("sam", "first")
         m2 = fs_store.publish("sam", "second")
@@ -357,8 +297,8 @@ class RelayTest(unittest.TestCase):
         self.assertIsInstance(stored_doc["expire_at"], datetime.datetime)
         self.assertEqual(stored_doc["expire_at"].tzinfo, datetime.timezone.utc)
 
-        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], "time", 0)], ["first", "second"])
-        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], "latest", 0)], ["second"])
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["first", "second"])
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["second"])
 
 
 if __name__ == "__main__":

@@ -138,62 +138,41 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def cached_text(path):
+def cached(path, parse=str):
+    """The file's content, parsed once per change of the file. None if it is missing."""
     try:
         st = path.stat()
     except OSError:
-        return ""
-    sig = (st.st_mtime_ns, st.st_size)
+        return None
+    key, sig = (path, parse), (st.st_mtime_ns, st.st_size)
     with _cache_lock:
-        hit = _file_cache.get(path)
-        if hit and hit[0] == sig:
-            return hit[1]
-    text = path.read_text(encoding="utf-8")
-    with _cache_lock:
-        _file_cache[path] = (sig, text)
-    return text
+        hit = _file_cache.get(key)
+    if not (hit and hit[0] == sig):
+        hit = (sig, parse(path.read_text(encoding="utf-8")))
+        with _cache_lock:
+            _file_cache[key] = hit
+    return hit[1]
 
 
 def cached_release():
-    try:
-        st = RELEASE.stat()
-    except OSError:
-        return {}
-    sig = (st.st_mtime_ns, st.st_size)
-    key = (RELEASE, "json")
-    with _cache_lock:
-        hit = _file_cache.get(key)
-        if hit and hit[0] == sig:
-            return dict(hit[1])
-    data = json.loads(RELEASE.read_text(encoding="utf-8"))
-    with _cache_lock:
-        _file_cache[key] = (sig, data)
-    return dict(data)
+    return dict(cached(RELEASE, json.loads) or {})
 
 
 def write_atomic(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".new")
-    draft = Path(temp)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".new")  # Made with mode 0600.
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
-            fd = None
             file.write(text)
             file.flush()
             os.fsync(file.fileno())  # A power cut must not leave an empty file.
-        os.chmod(draft, 0o600)
-        draft.replace(path)
-        with _cache_lock:
-            _file_cache.pop(path, None)
-            _file_cache.pop((path, "json"), None)
+        os.replace(temp, path)
     except BaseException:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        draft.unlink(missing_ok=True)
+        Path(temp).unlink(missing_ok=True)
         raise
+    with _cache_lock:
+        for key in [key for key in _file_cache if key[0] == path]:
+            del _file_cache[key]
 
 
 def save(path, data):
@@ -242,17 +221,14 @@ def read_quota():
                             capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise RuntimeError("agy could not read the quota")
-    found, seen = [], set()
+    found = {}
     for group in json.loads(result.stdout)["command"]["data"]["groups"]:
         for bucket in group.get("buckets", []):
             bucket_id = bucket.get("id")
             window = str(bucket.get("window") or "weekly").lower()
             reset = bucket.get("reset_time")
             if (not isinstance(bucket_id, str) or bucket_id not in QUOTAS or bucket.get("disabled")
-                    or window != "weekly" or not isinstance(reset, str)):
-                continue
-            name = QUOTAS[bucket_id]
-            if name in seen:
+                    or window != "weekly" or not isinstance(reset, str) or QUOTAS[bucket_id] in found):
                 continue
             left = bucket.get("remaining_fraction")
             if left is not None:
@@ -263,9 +239,8 @@ def read_quota():
                 seconds(reset)  # Validate timestamp format before accepting the bucket.
             except ValueError:
                 continue
-            seen.add(name)
-            found.append((name, left, reset))
-    return found
+            found[QUOTAS[bucket_id]] = (QUOTAS[bucket_id], left, reset)
+    return list(found.values())
 
 
 def plan_news(readings, told):
@@ -276,7 +251,7 @@ def plan_news(readings, told):
     lines = []
     now = time.time()
     for name, left, reset, _ in readings:
-        used = int((1 - left) * 10 + 1e-6) * 10
+        fresh = plan_told(left, reset)
         old = told.get(name)
         old_reset = old.get("reset") if old else None
         reset_shifted = bool(old_reset and now < seconds(reset) and (
@@ -286,17 +261,19 @@ def plan_news(readings, told):
             or (left >= 0.995 and old["left"] < 0.98)
             or (reset_shifted and (left > old["left"] + 0.005 or left >= 0.995))
         ))
-        if not old or used > old["used"] or (back and used < old["used"]):
+        if not old or fresh["used"] > old["used"] or (back and fresh["used"] < old["used"]):
             lines.append(quota_line(name, left, reset))
-        if not old or back:
-            told[name] = {"used": used, "left": left, "reset": reset}
-        else:
-            told[name] = {
-                "used": max(used, old["used"]),
-                "left": min(left, old["left"]),
-                "reset": old_reset if reset_shifted else reset,
-            }
+        told[name] = fresh if not old or back else {
+            "used": max(fresh["used"], old["used"]),
+            "left": min(left, old["left"]),
+            "reset": old_reset if reset_shifted else reset,
+        }
     return lines
+
+
+def plan_told(left, reset):
+    """What plan_news remembers about a quota: the part used in whole 10% steps."""
+    return {"used": int((1 - left) * 10 + 1e-6) * 10, "left": left, "reset": reset}
 
 
 def quota_line(name, left, reset):
@@ -346,7 +323,7 @@ use_lock = threading.Lock()  # Serializes use.json updates between check() and /
 
 
 def check():
-    """Reads the quota once and sends everything that is new, without holding use_lock across network I/O."""
+    """Reads the quota once and sends everything that is new. Network I/O runs outside use_lock."""
     raw_readings = try_quota()
     with use_lock:
         bot, use = load(BOT), load(USE)
@@ -356,58 +333,42 @@ def check():
         if use["misses"] == MISSES:
             unsent.append([bot["owner"], "I have not been able to read the quota for an hour. "
                                          "Run agy on the Mac and check that it is signed in."])
-        lines = plan_news(readings, use.setdefault("plan", {}))
-        if lines:
+        if lines := plan_news(readings, use.setdefault("plan", {})):
             unsent += [[chat, "\n".join([TITLE, *lines])] for chat in (bot["owner"], *map(int, bot["groups"]))]
-        first_batch = list(unsent)
+        first = list(unsent)
         save(USE, use)
-
-    sent1 = deliver_batch(bot, first_batch)  # First, so a problem with the shares can't stop it.
+    sent = deliver(bot, first)  # First, so a problem with the shares can't stop it.
 
     with use_lock:
         bot, use = load(BOT), load(USE)
-        drop_sent(use, sent1)
+        drop_sent(use, sent)
         try:
-            poll_spec = plan_relay_polls(bot, use, time.time())
+            job = poll_job(bot, use, time.time())
         finally:
             save(USE, use)
-
-    fetched = fetch_relays(poll_spec)
+    fetched = fetch_relays(job)
 
     with use_lock:
-        now = time.time()
-        bot, use = load(BOT), load(USE)
-        apply_collected(bot, use, fetched, now)
-        unsent = use.setdefault("unsent", [])
-        unsent += week_news(use, bot)  # Before the split starts a new week.
-        quotas = use.get("quotas")
-        fresh = ([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)]
-                 if isinstance(quotas, dict) else readings)
-        split(fresh, use)
-        unsent += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
+        now, bot, use = time.time(), load(BOT), load(USE)
+        apply_fetched(bot, use, fetched, now)
+        news = week_news(use, bot)  # Before the split starts a new week.
+        quotas = use.get("quotas", {})
+        split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use)
+        news += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
+        use["unsent"] += news
+        asking, pausing, offering = ask_job(use, bot), pause_jobs(use, bot), offer_job(use, bot)
         watch_counters(use, bot)
-        second_batch = list(unsent)
-        ask_job = plan_ask_release(use, bot)
-        pause_jobs = plan_pauses(use, bot["people"], bot.get("pausing", True), bot=bot)
-        offer_job = plan_offer_release(use, bot)
         save(USE, use)
-        # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
-        write_usage_file(bot, use)
+        write_usage_file(bot, use)  # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
 
-    sent2 = deliver_batch(bot, second_batch)
-    asked_new = send_ask_release(bot, ask_job)
-    sent_pauses = send_pauses(pause_jobs)
-    offered_new = send_offer_release(offer_job)
-
-    if sent2 or asked_new or sent_pauses or offered_new:
+    sent = deliver(bot, news)  # Older messages that failed above wait for the next run.
+    done = {"asked": send_ask(bot, asking), "offered": send_offer(offering)}
+    post_pauses(pausing)
+    if sent or any(done.values()):
         with use_lock:
             use = load(USE)
-            drop_sent(use, sent2)
-            if asked_new:
-                use["asked"] = asked_new
-            apply_pauses(use, sent_pauses)
-            if offered_new:
-                use["offered"] = offered_new
+            drop_sent(use, sent)
+            use.update({key: value for key, value in done.items() if value})
             save(USE, use)
 
 
@@ -415,17 +376,13 @@ def usage_file(bot):
     return Path(bot["plan"]).with_name("family-usage.md")
 
 
-def write_usage_file(bot, use=None):
-    use = load(USE) if use is None else use
+def write_usage_file(bot, use):
     audit = audit_text(use, bot["people"])
     body = overview(bot, links=False, use=use) + (f"\n\n{audit}" if audit else "")
-    write_atomic(
-        usage_file(bot),
-        f"Written by the family bot at {day_time()}. Don't edit.\n\n{body}\n",
-    )
+    write_atomic(usage_file(bot), f"Written by the family bot at {day_time()}. Don't edit.\n\n{body}\n")
 
 
-def deliver_batch(bot, messages):
+def deliver(bot, messages):
     return [message for message in messages if send(bot, *message)]
 
 
@@ -480,19 +437,14 @@ def clean_relay_url(url):
     return url
 
 
-def active_relay(bot=None):
-    """Returns (base_url, token) with precedence: FAMILY_LIMIT_RELAY env > bot['relay'] > ntfy.sh."""
-    saved = (bot or {}).get("relay") if isinstance(bot, dict) else None
-    saved_url = saved.get("url", "").rstrip("/") if isinstance(saved, dict) else ""
-    saved_tok = saved.get("token", "") if isinstance(saved, dict) else ""
-    env_url = (os.environ.get("FAMILY_LIMIT_RELAY") or "").strip().rstrip("/")
-    env_tok = (os.environ.get("FAMILY_LIMIT_RELAY_TOKEN") or "").strip()
-    if env_url:
-        tok = env_tok or (saved_tok if env_url == saved_url else "")
-        return env_url, tok
-    if saved_url:
-        return saved_url, saved_tok
-    return DEFAULT_RELAY, ""
+def active_relay(bot):
+    """(url, token): FAMILY_LIMIT_RELAY, else the family's own relay, else ntfy.sh."""
+    saved = bot.get("relay") or {}
+    url = (os.environ.get("FAMILY_LIMIT_RELAY") or "").strip().rstrip("/")
+    if not url:
+        return (saved["url"], saved.get("token", "")) if saved else (DEFAULT_RELAY, "")
+    token = (os.environ.get("FAMILY_LIMIT_RELAY_TOKEN") or "").strip()
+    return url, token or (saved.get("token", "") if url == saved.get("url") else "")
 
 
 def relay_headers(token=""):
@@ -504,50 +456,63 @@ def relay_post(base_url, topic, text, token="", wait=30):
                 wait=wait, headers=relay_headers(token))
 
 
-def relay_poll(base_url, topics, since, token="", wait=30):
-    request = urllib.request.Request(
-        f"{base_url}/{','.join(topics)}/json?poll=1&since={since}",
-        headers=relay_headers(token),
-    )
-    with urllib.request.urlopen(request, timeout=wait) as response:
+def relay_poll(base_url, topics, since, token=""):
+    request = urllib.request.Request(f"{base_url}/{','.join(topics)}/json?poll=1&since={since}",
+                                     headers=relay_headers(token))
+    with urllib.request.urlopen(request, timeout=30) as response:
         return [json.loads(line) for line in response if line.strip()]
 
 
 def relay_targets(bot, use, code=None):
-    """Active relay plus old relay during migration when still needed."""
-    base_url, token = active_relay(bot)
-    targets = [(base_url, token)]
+    """The active relay, plus the old one while a move still needs it (for one person, or for anyone)."""
+    targets = [active_relay(bot)]
     move = use.get("move")
-    if move and move["from"] != base_url:
-        need_old = (code in move.get("codes", ())) if code else bool(move.get("codes") or move.get("final_read"))
-        if need_old:
-            targets.append((move["from"], ""))
+    if move and (code in move["codes"] if code else move["codes"] or move["final_read"]):
+        targets.append((move["from"], move.get("token", "")))
     return targets
 
 
-def sync_relay_move(bot, use, base_url, now):
-    """Starts a direct per-computer move when the bot switches to a new relay URL."""
-    prev_url = use.get("relay")
+def last_seen(use, bot):
+    return use.get("last", {"time": bot["since"], "ids": []})
+
+
+def relay_released(bot):
+    """True once the signed counter carries the active relay, so counters can move to it by themselves."""
+    return relay_line(bot) in cached_release().get("program", "")
+
+
+def sync_relay_move(bot, use, now):
+    """Starts a direct per-computer move when the bot switches to a new relay."""
+    base_url, token = active_relay(bot)
+    saved = use.get("relay")
+    prev_url, prev_token = (saved, "") if isinstance(saved, str) else (saved or (None, ""))
     if prev_url is None and (use.get("last") or use.get("people")) and base_url != DEFAULT_RELAY:
         prev_url = DEFAULT_RELAY
     if prev_url and prev_url != base_url:
         for person in use.get("people", {}).values():
             person.pop("pause", None)
-            for comp in person.get("computers", {}).values():
-                comp["moved"] = False
-        old_last = use.get("last", {"time": bot["since"], "ids": []})
+            for computer in person.get("computers", {}).values():
+                computer["moved"] = False
+        use["move"] = {"from": prev_url, "token": prev_token, "codes": list(bot["people"]), "final_read": [],
+                       "last": last_seen(use, bot)}
         use["last"] = {"time": max(0, int(now) - DAY // 2), "ids": []}
         use["offered"] = [0, 0]
-        use["move"] = {"from": prev_url, "codes": list(bot["people"]), "final_read": [], "last": old_last}
-    use["relay"] = base_url
+    use["relay"] = [base_url, token]
 
 
-def move_pending(use, bot, now, released):
+def move_pending(use, bot, now):
     """Codes whose counters may still report to the old relay during a move."""
-    if not released:
+    if not relay_released(bot):
         return list(bot["people"])
-    return [code for code in bot["people"]
-            if any(not c.get("moved") for c in active_computers(use, code, now))]
+    return [code for code in bot["people"] if not all(c.get("moved") for c in active_computers(use, code, now))]
+
+
+def move_codes(use, bot, now):
+    """Codes to read on the old relay: those not moved yet, and those that get one last read."""
+    move, people = use["move"], bot["people"]
+    codes = [c for c in move["codes"] if c in people]
+    codes += [c for c in move_pending(use, bot, now) if c not in codes]
+    return codes, [c for c in move["final_read"] if c in people and c not in codes]
 
 
 def ingest_messages(messages, last, bot, use, now, moved=False):
@@ -605,92 +570,57 @@ def ingest_messages(messages, last, bot, use, now, moved=False):
                 person["requests"].append([when, quota, model, size, known, counts])
                 if known:
                     seen_ids.add(known)
-                ended = saved and seconds(saved["reset"]) <= now and when >= seconds(saved["reset"])
-                if not saved or (when >= saved["since"] and not ended):
+                if not saved or when < seconds(saved["reset"]) or now < seconds(saved["reset"]):
                     add_tokens(person, quota, model, counts)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass  # Not from a counter.
     return last
 
 
-def plan_relay_polls(bot, use, now):
-    """Updates move state and prepares relay poll cursors under use_lock without doing network I/O."""
-    base_url, token = active_relay(bot)
-    sync_relay_move(bot, use, base_url, now)
+def poll_job(bot, use, now):
+    """Updates the move and says what fetch_relays reads, under use_lock and without network I/O."""
+    sync_relay_move(bot, use, now)
     if not bot["people"]:
         return None
-    main_since = use.get("last", {"time": bot["since"], "ids": []})["time"]
-    old_poll = None
-    move = use.get("move")
-    if move:
-        released = relay_line(bot) in cached_release().get("program", "")
-        codes = [c for c in move.get("codes", []) if c in bot["people"]]
-        for code in move_pending(use, bot, now, released):
-            if code not in codes:
-                codes.append(code)
-        final_read = [c for c in move.get("final_read", []) if c in bot["people"] and c not in codes]
-        move["codes"], move["final_read"] = codes, final_read
-        poll_codes = [*codes, *final_read]
-        if poll_codes:
-            old_since = move.get("last", {"time": bot["since"], "ids": []})["time"]
-            old_poll = (move["from"], poll_codes, old_since)
-    return {"main": (base_url, list(bot["people"]), main_since, token), "old": old_poll}
+    base_url, token = active_relay(bot)
+    old = None
+    if move := use.get("move"):
+        move["codes"], move["final_read"] = move_codes(use, bot, now)
+        if codes := [*move["codes"], *move["final_read"]]:
+            old = (move["from"], codes, move["last"]["time"], move.get("token", ""))
+    return {"main": (base_url, list(bot["people"]), last_seen(use, bot)["time"], token), "old": old}
 
 
-def fetch_relays(spec):
-    """Fetches counter reports from the active (and migrating) relay outside use_lock."""
-    if not spec:
-        return None
-    base_url, topics, since, token = spec["main"]
-    out = {"main_ok": False, "main_msgs": [], "old_polled": bool(spec["old"]), "old_ok": True, "old_msgs": []}
-    try:
-        out["main_msgs"] = relay_poll(base_url, topics, since, token=token)
-        out["main_ok"] = True
-    except OFFLINE:
-        pass
-    if spec["old"]:
-        old_url, poll_codes, old_since = spec["old"]
+def fetch_relays(job):
+    """Reads the relays outside use_lock: a list of messages for each, or None if it could not be read."""
+    def poll(args):
         try:
-            out["old_msgs"] = relay_poll(old_url, poll_codes, old_since)
+            return relay_poll(*args) if args else []
         except OFFLINE:
-            out["old_ok"] = False
-    return out
+            return None
+    return job and {"main": poll(job["main"]), "old": poll(job["old"])}
 
 
-def apply_collected(bot, use, fetched, now):
-    """Applies fetched counter reports to use under use_lock."""
-    if not fetched or not bot["people"]:
+def apply_fetched(bot, use, fetched, now):
+    if not fetched:
         return
-    if fetched["main_ok"]:
+    if fetched["main"] is not None:
         if now - use.get("heard", now) > DAY / 2:
             use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
         use["heard"] = now
-        last = use.get("last", {"time": bot["since"], "ids": []})
-        use["last"] = ingest_messages(fetched["main_msgs"], last, bot, use, now, moved=True)
-
+        use["last"] = ingest_messages(fetched["main"], last_seen(use, bot), bot, use, now, moved=True)
     move = use.get("move")
     if not move:
         return
-    released = relay_line(bot) in cached_release().get("program", "")
-    codes = [c for c in move.get("codes", []) if c in bot["people"]]
-    for code in move_pending(use, bot, now, released):
-        if code not in codes:
-            codes.append(code)
-    final_read = [c for c in move.get("final_read", []) if c in bot["people"] and c not in codes]
-    if fetched["old_polled"] and fetched["old_ok"]:
-        old_last = move.get("last", {"time": bot["since"], "ids": []})
-        move["last"] = ingest_messages(fetched["old_msgs"], old_last, bot, use, now, moved=False)
-        final_read = []
-    elif not fetched["old_polled"]:
-        final_read = []
-    still_old = set(move_pending(use, bot, now, released))
-    for code in list(codes):
-        if code not in still_old:
-            codes.remove(code)
-            final_read.append(code)
-    move["codes"], move["final_read"] = codes, final_read
-    if released and not codes and not final_read:
-        use.pop("move", None)
+    codes, final_read = move_codes(use, bot, now)
+    if fetched["old"] is not None:
+        move["last"] = ingest_messages(fetched["old"], move["last"], bot, use, now)
+        final_read = []  # Their last read is done.
+    pending = move_pending(use, bot, now)
+    move["codes"] = [c for c in codes if c in pending]
+    move["final_read"] = final_read + [c for c in codes if c not in pending]
+    if relay_released(bot) and not move["codes"] and not move["final_read"]:
+        del use["move"]
 
 
 def plain(name):
@@ -734,7 +664,7 @@ def note_computer(person, report, when, moved=False):
         "system": system, "version": version, "state": state, "last": when,
         "since": before.get("since", when) if before.get("state") == state else when,
         "told": before.get("told", "ok") if state != "ok" else "ok",
-        "moved": True if moved else bool(before.get("moved", False)),
+        "moved": bool(moved or before.get("moved")),
     }
     if name:
         computers.pop("", None)  # The new counter took the place of an old one.
@@ -760,23 +690,14 @@ def record(use, code):
 
 
 def finalized_part(quota):
-    final = quota.get("final")
-    if not isinstance(final, dict):
-        return 0.0
-    used = sum(v for v in final.get("used", {}).values() if isinstance(v, (int, float)))
-    unknown = final.get("unknown", 0.0) if isinstance(final.get("unknown"), (int, float)) else 0.0
-    return used + unknown
-
-
-def unfinalized_part(quota):
-    return sum(drop[2] for drop in quota.get("drops", []))
+    final = quota.get("final") or {}
+    return sum(final.get("used", {}).values()) + final.get("unknown", 0.0)
 
 
 def append_audit(quota, entry):
     audit = quota.setdefault("audit", [])
     audit.append(entry)
-    if len(audit) > AUDIT_MAX:
-        del audit[:-AUDIT_MAX]
+    del audit[:-AUDIT_MAX]
 
 
 def log_event(message):
@@ -788,48 +709,38 @@ def log_event(message):
         pass
 
 
+def note_reset(quota, name, reason, left, reset):
+    append_audit(quota, {"kind": "reset", "at": time.time(), "reason": reason,
+                         "start": round(quota["start"], 6), "left": round(left, 6)})
+    log_event(f"quota reset [{name}] reason={reason} start={quota['start']:.3f} left={left:.3f} reset={reset}")
+
+
 def reset_quota(use, name, start, left, reset, since, reason, back=False, at=None):
     """Hard-resets one weekly quota in place, clearing all prior usage/drops/final and blocking pre-reset requests."""
     people = use.setdefault("people", {})
     quotas = use.setdefault("quotas", {})
-    at = since if at is None else at
     quota = quotas[name] = {
-        "start": start,
-        "low": start,
-        "left": left,
-        "reset": reset,
-        "at": at,
-        "since": since,
-        "unknown": 0.0,
-        "drops": [],
-        "back": back,
-        "audit": [],
+        "start": start, "low": start, "left": left, "reset": reset,
+        "at": since if at is None else at, "since": since,
+        "unknown": 0.0, "drops": [], "back": back, "audit": [],
     }
     for person in people.values():
         person["used"][name] = 0.0
         person["told"].pop(name, None)
         person.get("tokens", {}).pop(name, None)
-        person["requests"] = [req for req in person["requests"] if req[1] != name or req[0] >= since]
-        for request in person["requests"]:
-            if request[1] == name and request[0] >= since and len(request) > 5:
-                add_tokens(person, name, request[2], request[5])
+        person["requests"] = [r for r in person["requests"] if r[1] != name or r[0] >= since]
+        for r in person["requests"]:
+            if r[1] == name and len(r) > 5:
+                add_tokens(person, name, r[2], r[5])
     if reason != "init":
-        append_audit(quota, {
-            "kind": "reset",
-            "at": time.time(),
-            "reason": reason,
-            "start": round(start, 6),
-            "left": round(left, 6),
-        })
-        log_event(f"quota reset [{name}] reason={reason} start={start:.3f} left={left:.3f} reset={reset}")
+        note_reset(quota, name, reason, left, reset)
     return quota
 
 
 def hold_reset(quota, reset, old_reset, now):
     """Holds a new reset_time up to RESET_RACE_GRACE while remaining_fraction has not refreshed."""
     pending = quota.get("pending_reset")
-    if (not isinstance(pending, list) or len(pending) not in (2, 3)
-            or abs(seconds(pending[1]) - seconds(reset)) >= 3600):
+    if not (isinstance(pending, list) and len(pending) == 3 and abs(seconds(pending[1]) - seconds(reset)) < 3600):
         pending = quota["pending_reset"] = [now, reset, old_reset <= now + RESET_RACE_GRACE]
     return now - pending[0] < RESET_RACE_GRACE
 
@@ -851,47 +762,31 @@ def split(readings, use):
         quota = quotas.get(name)
         keep_old_reset = False
         if not quota:
-            quota = reset_quota(use, name, left, left, reset, int(at), "init", back=False, at=at)
+            quota = reset_quota(use, name, left, left, reset, int(at), "init", at=at)
         else:
-            old_reset = seconds(quota["reset"])
-            new_reset = seconds(reset)
+            old_reset, new_reset = seconds(quota["reset"]), seconds(reset)
             fin = finalized_part(quota)
-            unfin = unfinalized_part(quota)
+            unfin = sum(drop[2] for drop in quota["drops"])
             sched_due = now < new_reset and old_reset <= now
             early_shift = now < new_reset and new_reset > old_reset + DAY
             refreshed = left > quota["low"] + 0.005 or left >= 0.995
             full_gift = left >= 0.995 and (quota["low"] < 0.98 or fin > 0.005)
-            partial_gift = (left > quota["low"] + RESET_GIFT_JUMP
-                            and (left - quota["low"]) > unfin + 0.005)
+            partial_gift = left > quota["low"] + RESET_GIFT_JUMP and (left - quota["low"]) > unfin + 0.005
             was_empty = quota["left"] <= 0
 
-            if (sched_due or early_shift) and refreshed:
-                reason = "scheduled_reset" if sched_due else "early_reset"
-                since = int(min(old_reset, at)) if sched_due else int(min(max(quota["at"], at - WIDE_GAP), at))
-                quota = reset_quota(use, name, 1.0, left, reset, since, reason, back=was_empty, at=since)
-            elif (sched_due or early_shift) and not refreshed:
-                # Hold old reset_time up to RESET_RACE_GRACE in case remaining_fraction refreshes next.
-                # Boundary rotations cut over as scheduled_reset; mid-week postponements adopt reset without wiping.
-                if hold_reset(quota, reset, old_reset, now):
+            if sched_due or early_shift:
+                if refreshed:
+                    reason = "scheduled_reset" if sched_due else "early_reset"
+                    since = int(min(old_reset, at)) if sched_due else int(min(max(quota["at"], at - WIDE_GAP), at))
+                    quota = reset_quota(use, name, 1.0, left, reset, since, reason, back=was_empty)
+                elif hold_reset(quota, reset, old_reset, now):
+                    # Boundary rotations cut over as scheduled_reset; mid-week postponements adopt reset without wiping.
                     keep_old_reset = True
+                elif quota.pop("pending_reset")[2]:
+                    quota = reset_quota(use, name, left, left, reset, int(at), "scheduled_reset", back=was_empty, at=at)
                 else:
-                    pending = quota.pop("pending_reset", [])
-                    was_due = pending[2] if len(pending) > 2 else sched_due
-                    if was_due:
-                        quota = reset_quota(use, name, left, left, reset, int(at), "scheduled_reset", back=was_empty, at=at)
-                    else:
-                        quota.pop("reported", None)
-                        append_audit(quota, {
-                            "kind": "reset",
-                            "at": now,
-                            "reason": "postponed",
-                            "start": round(quota["start"], 6),
-                            "left": round(left, 6),
-                        })
-                        log_event(
-                            f"quota reset [{name}] reason=postponed "
-                            f"start={quota['start']:.3f} left={left:.3f} reset={reset}"
-                        )
+                    quota.pop("reported", None)
+                    note_reset(quota, name, "postponed", left, reset)
             elif full_gift or partial_gift:
                 already_full = quota["left"] >= 0.995 and (quota["low"] < 0.98 or fin > 0.005)
                 reason = "auto_heal" if (full_gift and already_full) else ("gift_full_reset" if full_gift else "gift_partial_reset")
@@ -902,33 +797,31 @@ def split(readings, use):
         if left < quota["low"]:
             quota["drops"].append([*sorted([quota["at"], at]), quota["low"] - left])
             quota["low"] = left
-        elif quota["low"] == quota["start"] and not finalized_part(quota):
-            quota["start"] = quota["low"] = left  # The first reading was in a short drop.
-            if left > 0.02:
-                quota.pop("told", None)
-        elif left > quota["low"]:
-            # Small Google wobble/rebate: subtract only from recent unfinalized drops.
-            back = left - quota["low"]
-            for drop in reversed(quota["drops"]):
-                drop[2], back = max(0.0, drop[2] - back), max(0.0, back - drop[2])
-            quota["drops"] = [drop for drop in quota["drops"] if drop[2] > 1e-12]
-            quota["low"] = left - back  # Never double-charge drops already finalized before this rebate.
+        else:
+            if quota["low"] == quota["start"] and not finalized_part(quota):
+                quota["start"] = quota["low"] = left  # The first reading was in a short drop.
+            elif left > quota["low"]:
+                # Small Google wobble/rebate: subtract only from recent unfinalized drops.
+                back = left - quota["low"]
+                for drop in reversed(quota["drops"]):
+                    drop[2], back = max(0.0, drop[2] - back), max(0.0, back - drop[2])
+                quota["drops"] = [drop for drop in quota["drops"] if drop[2] > 1e-12]
+                quota["low"] = left - back  # Never double-charge drops already finalized before this rebate.
             if left > 0.02:
                 quota.pop("told", None)
         quota.update(left=left, at=at)
-        if not (quota.get("reset") and keep_old_reset):
+        if not keep_old_reset:
             quota["reset"] = reset
 
     # Auto-heal invariant check for corrupted legacy state (e.g. 100% left with leftover finalized usage).
     for name, quota in list(quotas.items()):
-        has_final = isinstance(quota.get("final"), dict)
-        locked_used = (finalized_part(quota) if has_final else
+        locked_used = (finalized_part(quota) if "final" in quota else
                        sum(person["used"].get(name, 0.0) for person in people.values()) + quota.get("unknown", 0.0))
         actual = max(0.0, quota["start"] - quota["left"])
         corrupt_full = quota["left"] >= 0.995 and (quota["low"] < 0.98 or locked_used > 0.005)
         corrupt_excess = locked_used > actual + 0.05 and quota["left"] > quota["low"] + 0.02
         if corrupt_full or corrupt_excess:
-            reset_quota(use, name, quota["left"], quota["left"], quota["reset"], int(now), "auto_heal", at=quota["at"])
+            reset_quota(use, name, quota["left"], quota["left"], quota["reset"], int(quota["at"]), "auto_heal", at=quota["at"])
 
     active_ids = {request[4] for person in people.values() for request in person["requests"]}
     for name, quota in quotas.items():
@@ -936,52 +829,41 @@ def split(readings, use):
             "used": {code: person["used"].get(name, 0.0) for code, person in people.items()},
             "unknown": quota["unknown"],
             "costs": copy.deepcopy(use.setdefault("costs", {}).get(name, {})),
-            "until": quota["since"],
         })
         quota["drops"].sort(key=lambda drop: drop[1])
         while quota["drops"] and quota["drops"][0][1] <= now - LOCK_AFTER:
-            drop = quota["drops"].pop(0)
-            entry = charge(final, drop, name, quota["since"], use, finalize=True)
+            entry = charge(final, quota["drops"].pop(0), name, quota["since"], use, finalize=True)
             append_audit(quota, entry)
             if entry["unknown"] >= 0.005:
-                log_event(
-                    f"drop locked [{name}] +{entry['unknown'] * PROS:.2f} Pros unknown "
-                    f"(total {entry['part'] * PROS:.2f} Pros, reason={entry['reason']})"
-                )
+                log_event(f"drop locked [{name}] +{entry['unknown'] * PROS:.2f} Pros unknown "
+                          f"(total {entry['part'] * PROS:.2f} Pros, reason={entry['reason']})")
         if "taken" in final:
             final["taken"] = {k: v for k, v in final["taken"].items() if k in active_ids}
         if "learned" in final:
             final["learned"] = [k for k in final["learned"] if k in active_ids]
         sums = copy.deepcopy(final)
-        preview = []
-        for drop in quota["drops"]:
-            if drop[1] <= now - SETTLE:
-                preview.append(charge(sums, drop, name, quota["since"], use, finalize=False))
-            else:
-                preview.append({
-                    "kind": "drop", "begin": drop[0], "end": drop[1], "part": drop[2],
-                    "state": "waiting", "shares": {}, "unknown": 0.0, "reason": "waiting",
-                })
-        quota["preview"] = preview
+        quota["preview"] = [charge(sums, drop, name, quota["since"], use, finalize=False) if drop[1] <= now - SETTLE
+                            else drop_entry(drop, "waiting", "waiting") for drop in quota["drops"]]
         quota["unknown"] = sums["unknown"]
         use.setdefault("costs", {})[name] = sums["costs"]
         for code, person in people.items():
             person["used"][name] = sums["used"].get(code, 0.0)
 
 
-def max_rate(quota, model):
-    base = MAX_TOKEN_COST.get(quota, 5e-7) * guess(model)
-    if HEAVY_MODELS.search(model):
-        return base * 2.0  # Opus (1e-6) and Argon (4e-7) carry higher per-token quota billing.
-    return base
+def drop_entry(drop, state, reason, shares=None, unknown=0.0):
+    begin, end, part = drop
+    return {"kind": "drop", "begin": begin, "end": end, "part": part, "state": state,
+            "shares": shares or {}, "unknown": unknown, "reason": reason}
 
 
-def learned_costs(costs, quota=None):
+def max_rate(quota, model):  # Opus (1e-6) and Argon (4e-7) carry higher per-token quota billing.
+    return MAX_TOKEN_COST[quota] * guess(model) * (2.0 if HEAVY_MODELS.search(model) else 1.0)
+
+
+def learned_costs(costs, quota):
     """Models with enough single-user weekly usage to trust their token cost, excluding stale/poisoned rates."""
-    return {
-        name: cost for name, cost in costs.items()
-        if cost[0] >= LEARNED and cost[1] and (quota is None or cost[0] / cost[1] <= max_rate(quota, name) * (1 + 1e-9))
-    }
+    return {name: cost for name, cost in costs.items()
+            if cost[0] >= LEARNED and cost[1] and cost[0] / cost[1] <= max_rate(quota, name) * (1 + 1e-9)}
 
 
 def charge(sums, drop, name, since, use, finalize=False):
@@ -994,29 +876,20 @@ def charge(sums, drop, name, since, use, finalize=False):
     """
     begin, end, part = drop
     first = max(begin - LAG, since)
-    rows = []
-    for code, person in use["people"].items():
-        for request in person["requests"]:
-            when, quota, model, size, number = request[:5]
-            if quota == name and first <= when <= end:
-                rows.append((number, code, model, size))
+    rows = [(r[4], code, r[2], r[3]) for code, person in use["people"].items()
+            for r in person["requests"] if r[1] == name and first <= r[0] <= end]
     forgotten = begin < use.get("deaf", 0) < end
     wide_gap = (end - begin) > WIDE_GAP
     if not rows or forgotten:
-        unknown_added = part if (forgotten or finalize) else 0.0
-        if unknown_added > 0:
-            sums["unknown"] += unknown_added
-            sums["until"] = max(sums["until"], end)
-        reason = "relay_gap" if forgotten else ("no_reports" if finalize else "settling")
-        return {
-            "kind": "drop", "begin": begin, "end": end, "part": part,
-            "state": "locked" if (finalize or forgotten) else "settling",
-            "shares": {}, "unknown": unknown_added, "reason": reason,
-        }
+        lost = part if (forgotten or finalize) else 0.0
+        sums["unknown"] += lost
+        return drop_entry(drop, "locked" if (finalize or forgotten) else "settling",
+                          "relay_gap" if forgotten else ("no_reports" if finalize else "settling"), unknown=lost)
     known = learned_costs(sums["costs"], name)
-    costs = [token_cost(sums["costs"], model, name) * size for _, _, model, size in rows]
+    costs = [token_cost(known, model) * size for _, _, model, size in rows]
     # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
-    taken = [sums.get("taken", {}).get(number, 0.0) for number, *_ in rows]
+    taken_by_id = sums.setdefault("taken", {})
+    taken = [taken_by_id.get(number, 0.0) for number, *_ in rows]
     total_taken = sum(taken)
     ceilings = [max_rate(name, model) * size for _, _, model, size in rows]
     max_cost = [min(ceil, ANOMALY * cost) if model in known else ceil
@@ -1024,21 +897,17 @@ def charge(sums, drop, name, since, use, finalize=False):
 
     anomalous = wide_gap or (total_taken + part > sum(max_cost) + 1e-12)
     if anomalous:
-        caps = [max(0.0, (min(cost, ceil) if model in known else ceil) - before)
+        left = [max(0.0, (min(cost, ceil) if model in known else ceil) - before)
                 for (_, _, model, *_), cost, ceil, before in zip(rows, costs, ceilings, taken)]
-        charged = min(part, sum(caps))
+        charged = min(part, sum(left))
         excess = part - charged
-        left = caps
     else:
-        charged = part
-        excess = 0.0
+        charged, excess = part, 0.0
         scale = (total_taken + part) / sum(costs)
         left = [max(0.0, cost * scale - before) for cost, before in zip(costs, taken)]
 
     left_total = sum(left)
-    active = []
-    shares_by_code = {}
-    sums.setdefault("taken", {})
+    active, shares_by_code = [], {}
     if charged > 0 and left_total > 0:
         for row, open_cost, before in zip(rows, left, taken):
             if open_cost <= 0:
@@ -1046,17 +915,17 @@ def charge(sums, drop, name, since, use, finalize=False):
             number, code = row[0], row[1]
             share = charged * open_cost / left_total
             sums["used"][code] = sums["used"].get(code, 0.0) + share
-            sums["taken"][number] = before + share
+            taken_by_id[number] = before + share
             shares_by_code[code] = shares_by_code.get(code, 0.0) + share
             active.append((*row, before))
     unknown_added = excess if (excess > 0 and finalize) else 0.0
-    if unknown_added > 0:
-        sums["unknown"] += unknown_added
+    sums["unknown"] += unknown_added
 
     if not anomalous and len({(code, model) for _, code, model, *_ in active}) == 1:
         # One person worked with only one model, so this is what it really costs.
-        learned = set(sums.get("learned", ()))
-        if not any(before > 0 and number not in learned for number, *_, before in active):
+        learned = sums.setdefault("learned", [])
+        seen = set(learned)
+        if not any(before > 0 and number not in seen for number, *_, before in active):
             model = active[0][2]
             used, size = sums["costs"].get(model, [0.0, 0.0])
             if used and (not size or used / size > max_rate(name, model) * (1 + 1e-9)):
@@ -1064,29 +933,17 @@ def charge(sums, drop, name, since, use, finalize=False):
             if used > 0.2:
                 used, size = used / 2, size / 2  # Newer use counts more, because Google can change the cost.
             # A drop can come in parts. The tokens of a request count once.
-            add_size = sum(tokens for number, _, _, tokens, _ in active if number not in learned)
+            new = [row for row in active if row[0] not in seen]
+            add_size = sum(row[3] for row in new)
             if add_size > 0 or size > 0:
                 sums["costs"][model] = [used + charged, size + add_size]
-                learned_list = sums.setdefault("learned", [])
-                for number, *_ in active:
-                    if number not in learned:
-                        learned.add(number)
-                        learned_list.append(number)
-    sums["until"] = max(sums["until"], end)
-    if excess > 1e-9:
-        reason = ("wide_gap" if wide_gap else "capped_anomaly") if finalize else "settling_excess"
-    else:
-        reason = "matched"
-    return {
-        "kind": "drop", "begin": begin, "end": end, "part": part,
-        "state": "locked" if finalize else "settling",
-        "shares": shares_by_code, "unknown": unknown_added, "reason": reason,
-    }
+                learned += [row[0] for row in new]
+    reason = (("wide_gap" if wide_gap else "capped_anomaly") if finalize else "settling_excess") if excess > 1e-9 else "matched"
+    return drop_entry(drop, "locked" if finalize else "settling", reason, shares=shares_by_code, unknown=unknown_added)
 
 
-def token_cost(costs, model, quota=None):
+def token_cost(known, model):
     """The learned cost of a token, or a guess on the same scale. Only the cost next to other models matters."""
-    known = learned_costs(costs, quota)
     if model in known:
         return known[model][0] / known[model][1]
     scale = sum(used for used, _ in known.values()) / sum(guess(name) * size for name, (_, size) in known.items()) if known else 1
@@ -1158,7 +1015,7 @@ def week_news(use, bot):
         if quota["start"] < 0.995:
             lines.append(f"I started counting when {quota['start'] * 100:.0f}% was left.")
         for code, person in bot["people"].items():
-            percent = next(percent for other, _, _, percent in shares(use, code, person) if other == name)
+            _, percent = share_of(use, code, person, name)
             lines.append(f"\n{person['name']}: {percent}% of {pros(person['pros'])} used")
             lines += token_lines(use, code, name)
         lines.append(f"\nUnknown: {quota['unknown'] * 100:.0f}% of the plan was used without a counter")
@@ -1173,60 +1030,60 @@ def token_lines(use, code, *names):
             for name in names or tokens for model, (count, new, cached, output) in tokens.get(name, {}).items()]
 
 
-pause_send_lock = threading.Lock()
-
-
-def plan_pauses(use, people, pausing, bot=None):
-    """Computes which pause payloads need to be posted to the relay without doing network I/O."""
-    now = time.time()
-    jobs = []
-    for code, person in people.items():
-        known = record(use, code)
+def pause_jobs(use, bot):
+    """The pauses to post on the relay, worked out under use_lock without network I/O."""
+    now, jobs = time.time(), []
+    for code, person in bot["people"].items():
+        state = record(use, code)
         pause = {"gemini" if name == "Gemini" else "other": {
             "until": seconds(quota["reset"]),
             "text": f"You have used all {pros(person['pros'])} of your share of the family plan for {name}. It is paused "
                     f"for you until {local_time(quota['reset'])}. Ask the owner of the plan if you need more.",
-        } for name, quota, _, percent in shares(use, code, person) if percent >= 100 and pausing}
-        prev = known.get("pause", [{}, 0])
+        } for name, quota, _, percent in shares(use, code, person) if percent >= 100} if bot.get("pausing", True) else {}
+        prev = state.get("pause", [{}, 0])
         last, at = prev
-        if known["counter"] and (pause != last or pause and now - at > AGAIN):
+        if state["counter"] and (pause != last or pause and now - at > AGAIN):
             jobs.append((code, pause, list(prev), relay_targets(bot, use, code=code)))
     return jobs
 
 
 def send_pauses(jobs, wait=30):
-    if not jobs:
-        return []
     sent = []
-    with pause_send_lock:
-        for code, pause, prev, targets in jobs:
-            payload = json.dumps(pause)
-            try:
-                for target_url, target_tok in targets:
-                    relay_post(target_url, f"{code}-pause", payload, token=target_tok, wait=wait)
-                sent.append((code, pause, prev, time.time()))
-            except OFFLINE:
-                pass  # The next run tries again.
+    for code, pause, prev, targets in jobs:
+        try:
+            for url, token in targets:
+                relay_post(url, f"{code}-pause", json.dumps(pause), token=token, wait=wait)
+            sent.append((code, pause, prev, time.time()))
+        except OFFLINE:
+            pass  # The next run tries again.
     return sent
+
+
+def post_pauses(jobs, wait=30):
+    if sent := send_pauses(jobs, wait=wait):
+        with use_lock:
+            use = load(USE)
+            apply_pauses(use, sent)
+            save(USE, use)
 
 
 def apply_pauses(use, sent):
     for code, pause, prev, when in sent:
-        known = record(use, code)
-        if known.get("pause", [{}, 0]) == prev:
-            known["pause"] = [pause, when]
-        else:
-            known["pause"] = [None, 0]  # Concurrent /reset raced; force next check() to re-post true state.
+        state = record(use, code)
+        # If /reset changed the pause meanwhile, the next check() posts the true state again.
+        state["pause"] = [pause, when] if state.get("pause", [{}, 0]) == prev else [None, 0]
+
+
+def share_of(use, code, person, name):
+    part = use.get("people", {}).get(code, {}).get("used", {}).get(name, 0.0)
+    share = person["pros"] / PROS
+    return round(part * PROS, 1), (int(part / share * 100 + 1e-6) if share else 0)
 
 
 def shares(use, code, person):
     """How much of their own share of each weekly quota a person has used, in real Pros and in percent."""
-    used = use.get("people", {}).get(code, {}).get("used", {})
     for name, quota in use.get("quotas", {}).items():
-        share = person["pros"] / PROS
-        part = used.get(name, 0.0)
-        percent = int(part / share * 100 + 1e-6) if share else 0
-        yield name, quota, round(part * PROS, 1), percent
+        yield name, quota, *share_of(use, code, person, name)
 
 
 def share_lines(use, code, person):
@@ -1304,7 +1161,7 @@ def relay_line(bot):
 
 def counter_program(bot):
     """The counter source on disk with the family's own relay (if configured) baked in before signing."""
-    program = cached_text(COUNTER)
+    program = cached(COUNTER) or ""
     marker, line = "const RELAY = null;", relay_line(bot)
     if line == marker:
         return program
@@ -1313,7 +1170,7 @@ def counter_program(bot):
     return program.replace(marker, line, 1)
 
 
-def plan_ask_release(use, bot):
+def ask_job(use, bot):
     """Prepares the owner's release prompt without doing network I/O under use_lock."""
     new = digest(counter_program(bot))
     if new in (use.get("asked"), digest(cached_release().get("program", ""))):
@@ -1326,7 +1183,7 @@ def plan_ask_release(use, bot):
     return new, text
 
 
-def send_ask_release(bot, job):
+def send_ask(bot, job):
     if not job:
         return None
     new, text = job
@@ -1360,7 +1217,7 @@ def release(bot, asked):
         f"\n\nI sent the file with the steps to {', '.join(sent)}." if sent else "")
 
 
-def plan_offer_release(use, bot):
+def offer_job(use, bot):
     """Prepares signed counter update chunks to post on the relay outside use_lock."""
     new = cached_release()
     if not new.get("version") or "signature" not in new:
@@ -1368,26 +1225,23 @@ def plan_offer_release(use, bot):
     move = use.get("move")
     version, at = use.get("offered", [0, 0])
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
-    released = relay_line(bot) in new.get("program", "")
-    moving = bool(move and released and (move.get("codes") or move.get("final_read")))
+    moving = bool(move and relay_released(bot) and (move["codes"] or move["final_read"]))
     if not ((behind or moving) and (version != new["version"] or time.time() - at > AGAIN)):
         return None
     packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
     pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
-    targets = relay_targets(bot, use) if moving else [active_relay(bot)]
-    return new["version"], bot["updates"], pieces, targets
+    return new["version"], bot["updates"], pieces, (relay_targets(bot, use) if moving else [active_relay(bot)])
 
 
-def send_offer_release(job):
+def send_offer(job):
     if not job:
         return None
-    rel_version, topic, pieces, targets = job
+    version, topic, pieces, targets = job
     try:
-        for target_url, target_tok in targets:
+        for url, token in targets:
             for part, data in enumerate(pieces):
-                piece = {"version": rel_version, "part": part, "of": len(pieces), "data": data}
-                relay_post(target_url, topic, json.dumps(piece), token=target_tok)
-        return [rel_version, time.time()]
+                relay_post(url, topic, json.dumps({"version": version, "part": part, "of": len(pieces), "data": data}), token=token)
+        return [version, time.time()]
     except OFFLINE:
         return None
 
@@ -1626,7 +1480,7 @@ def member(change):
         join_group(bot, chat)
     elif not inside and group in bot["groups"]:
         del bot["groups"][group]
-        clear_group_context(group)
+        take_group_context(group)
     reads = bot["reads"]
     if status != "administrator" or group not in bot["groups"]:
         bot["reads"] = [other for other in reads if other != group]
@@ -1812,7 +1666,7 @@ def answer_group(bot, message, text):
         new = str(message["migrate_to_chat_id"])
         bot["groups"][new] = bot["groups"].pop(group_id)
         bot["reads"] = [new if group == group_id else group for group in bot["reads"]]
-        migrate_group_context(group_id, new)
+        merge_group_context(new, take_group_context(group_id))
         save(BOT, bot)
         return
     if message.get("from", {}).get("is_bot"):
@@ -1824,15 +1678,12 @@ def answer_group(bot, message, text):
     name = "@" + bot["username"].lower()
     word = text.split()[0].lower() if text else ""
     command, _, to = word.partition("@")
-    if word.startswith("/"):
-        if "@" + to != name and word != "/usage" and not (sender == bot["owner"] and word in ("/add", "/remove", "/join")):
-            return  # Meant for another bot.
-        is_command, mentioned = True, False
-    else:
-        is_command, mentioned = False, mentions_bot(bot, message)
-    if not is_command and not mentioned:
+    is_command = word.startswith("/")
+    if is_command and "@" + to != name and word != "/usage" and not (sender == bot["owner"] and word in ("/add", "/remove", "/join")):
+        return  # Meant for another bot.
+    if not is_command and not mentions_bot(bot, message):
         if group_id in bot["groups"] and text:
-            record_group_context(group_id, message, text, forwarded=False)
+            record_group_context(group_id, message, text)
         return  # Not meant for the bot.
     if sender == bot["owner"]:
         join_group(bot, chat)
@@ -1841,21 +1692,21 @@ def answer_group(bot, message, text):
     lines = [plan_text(use)]
     lines += [share_text(use, code, person) for code, person in bot["people"].items() if person["chat"] == sender] or [
         "You have no Pros of your own in this plan yet."]
-    if is_command and command in ("/usage", "/start"):
+    if not is_command:
+        stripped = mention_pattern(bot["username"]).sub("", text).strip()
+        ask_agent(message, stripped, "\n\n".join(lines),
+                  {"recent": take_group_context(group_id), "quoted": reply_context_of(bot, message)})
+    elif command in ("/usage", "/start"):
         say(bot, chat["id"], "\n\n".join(lines), message["message_id"])
-    elif is_command and command == "/join":
+    elif command == "/join":
         if not waiting(bot):
             say(bot, chat["id"], "Everyone in the family plan has joined already.", message["message_id"])
         else:
             post_join_button(bot, waiting(bot))
-    elif is_command and command in ("/add", "/remove") and sender == bot["owner"]:
+    elif command in ("/add", "/remove") and sender == bot["owner"]:
         say(bot, chat["id"], owner_command(bot, text), message["message_id"])
-    elif is_command:
-        say(bot, chat["id"], "Please send me that in our private chat.", message["message_id"])
     else:
-        stripped = mention_pattern(bot["username"]).sub("", text).strip()
-        context = {"recent": take_group_context(group_id), "quoted": reply_context_of(bot, message)}
-        ask_agent(message, stripped, "\n\n".join(lines), context)
+        say(bot, chat["id"], "Please send me that in our private chat.", message["message_id"])
 
 
 def say(bot, chat, words, reply_to=None):
@@ -1887,50 +1738,41 @@ def owner_command(bot, text):
     return change_plan(bot, changes) if changes else overview(bot)
 
 
+RESET_TARGETS = {
+    **dict.fromkeys(("", "all", "both"), tuple(QUOTAS.values())),
+    **dict.fromkeys(("gemini", "g"), ("Gemini",)),
+    **dict.fromkeys(("claude", "gpt", "3p", "claude and gpt", "other"), ("Claude and GPT",)),
+}
+
+
 def manual_reset(bot, target=""):
     """Owner-only /reset command: hard-resets one or both weekly quotas to current live remaining_fraction."""
-    arg = target.strip().lower()
-    if arg in ("", "all", "both"):
-        names = list(QUOTAS.values())
-    elif arg in ("gemini", "g"):
-        names = ["Gemini"]
-    elif arg in ("claude", "gpt", "3p", "claude and gpt", "other"):
-        names = ["Claude and GPT"]
-    else:
+    names = RESET_TARGETS.get(target.strip().lower())
+    if not names:
         return "Write /reset, /reset gemini, or /reset claude."
-    raw_readings = try_quota()
-    live = {name: (left, reset) for name, left, reset in raw_readings if left is not None}
-    now = time.time()
-    reset_names = []
+    live = {name: (left, reset) for name, left, reset in try_quota() if left is not None}
+    now, reset_names = time.time(), []
     with use_lock:
         use = load(USE)
-        quotas = use.setdefault("quotas", {})
-        plan_told = use.setdefault("plan", {})
-        recent = use.setdefault("recent", {})
+        quotas, told, recent = use.setdefault("quotas", {}), use.setdefault("plan", {}), use.setdefault("recent", {})
         for name in names:
-            existing = quotas.get(name)
             if name in live:
                 left, reset = live[name]
                 recent[name] = [[now, left, reset]]
-            elif existing:
-                left, reset = existing["left"], existing["reset"]
+            elif name in quotas:
+                left, reset = quotas[name]["left"], quotas[name]["reset"]
             else:
                 continue
-            reset_quota(use, name, left, left, reset, int(now), "manual_reset", back=False, at=now)
-            plan_told[name] = {"used": int((1 - left) * 10 + 1e-6) * 10, "left": left, "reset": reset}
+            reset_quota(use, name, left, left, reset, int(now), "manual_reset", at=now)
+            told[name] = plan_told(left, reset)
             reset_names.append(name)
         if not reset_names:
             return "No quota readings yet. Try again in a few minutes."
-        pause_jobs = plan_pauses(use, bot["people"], bot.get("pausing", True), bot=bot)
+        jobs = pause_jobs(use, bot)
         save(USE, use)
         write_usage_file(bot, use)
         summary = "\n\n".join(who_used_what(use, bot["people"]))
-    sent_pauses = send_pauses(pause_jobs, wait=5)
-    if sent_pauses:
-        with use_lock:
-            use = load(USE)
-            apply_pauses(use, sent_pauses)
-            save(USE, use)
+    post_pauses(jobs, wait=5)
     return f"Reset {', '.join(reset_names)} to the current quota.\n\n{summary}"
 
 
@@ -1958,7 +1800,7 @@ def who_used_what(use, people):
     for name, quota in use.get("quotas", {}).items():
         lines = [quota_line(name, quota["left"], quota["reset"])]
         for code, person in people.items():
-            used, percent = next((used, percent) for other, _, used, percent in shares(use, code, person) if other == name)
+            used, percent = share_of(use, code, person, name)
             lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%)"
                          + ("" if computers_of(use, code) else ", no counter yet"))
         used = {code: person["used"].get(name, 0.0) for code, person in use["people"].items()}
@@ -1973,35 +1815,27 @@ def who_used_what(use, people):
     return parts or ["The first reading comes in a few minutes."]
 
 
-def short_time(when):
-    local = time.localtime(when)
-    return f"{local.tm_hour:02d}:{local.tm_min:02d}"
-
-
 def audit_text(use, people):
     """Compact recent drop/reset audit trail written to local family-usage.md for owner diagnostics."""
     names = {code: person["name"] for code, person in people.items()}
     sections = []
-    for qname, quota in use.get("quotas", {}).items():
+    for name, quota in use.get("quotas", {}).items():
         entries = [*(quota.get("audit") or ()), *(quota.get("preview") or ())]
         if not entries:
             continue
-        lines = [f"Recent {qname} drops (audit):"]
+        lines = [f"Recent {name} drops (audit):"]
         for item in entries[-AUDIT_MAX:]:
             if item.get("kind") == "reset":
-                lines.append(
-                    f"- {day_time(item['at'])} [reset:{item['reason']}] "
-                    f"start={item['start'] * 100:.0f}%, left={item['left'] * 100:.0f}%"
-                )
+                lines.append(f"- {day_time(item['at'])} [reset:{item['reason']}] "
+                             f"start={item['start'] * 100:.0f}%, left={item['left'] * 100:.0f}%")
             else:
-                span = f"{short_time(item['begin'])}-{short_time(item['end'])}"
+                span = f"{time.strftime('%H:%M', time.localtime(item['begin']))}-{time.strftime('%H:%M', time.localtime(item['end']))}"
                 total_pros = round(item["part"] * PROS, 2)
                 bits = [f"{names.get(code, code[:6])} {round(val * PROS, 2):g}"
                         for code, val in item.get("shares", {}).items() if val >= 0.0005]
                 if item.get("unknown", 0.0) >= 0.0005:
                     bits.append(f"Unknown {round(item['unknown'] * PROS, 2):g}")
-                detail = ", ".join(bits) if bits else "unassigned"
-                lines.append(f"- {span} {total_pros:g} Pros [{item['state']}:{item['reason']}] -> {detail}")
+                lines.append(f"- {span} {total_pros:g} Pros [{item['state']}:{item['reason']}] -> {', '.join(bits) or 'unassigned'}")
         sections.append("\n".join(lines))
     return "\n\n".join(sections)
 
@@ -2012,23 +1846,22 @@ def move_line(use, people):
     if not move:
         return ""
     now = time.time()
-    total, moved_count, waiting = 0, 0, []
+    total, moved, left_behind = 0, 0, []
     for code, person in people.items():
         active = active_computers(use, code, now)
-        for comp in active:
+        for computer in active:
             total += 1
-            if comp.get("moved"):
-                moved_count += 1
+            if computer.get("moved"):
+                moved += 1
             else:
-                waiting.append(f"{person['name']}'s {comp['system']}")
-        if not active and use.get("people", {}).get(code, {}).get("counter") and code in move.get("codes", ()):
+                left_behind.append(f"{person['name']}'s {computer['system']}")
+        if not active and use.get("people", {}).get(code, {}).get("counter") and code in move["codes"]:
             total += 1
-            waiting.append(person["name"])
-    if waiting:
-        return f"Moving to the new relay: {moved_count} of {total} computers moved ({', '.join(waiting)} not yet)."
-    if total:
-        return f"Moving to the new relay: {moved_count} of {total} computers moved."
-    return ""
+            left_behind.append(person["name"])
+    if not total:
+        return ""
+    line = f"Moving to the new relay: {moved} of {total} computers moved"
+    return line + (f" ({', '.join(left_behind)} not yet)." if left_behind else ".")
 
 
 def overview(bot, links=True, use=None):
@@ -2065,7 +1898,7 @@ def own_counter(bot, code):
     base_url, token = active_relay(bot)
     move = load(USE).get("move")
     if (token or move) and relay_line(bot) not in program:
-        base_url = move["from"] if isinstance(move, dict) and move.get("from") else DEFAULT_RELAY
+        base_url = move["from"] if move else DEFAULT_RELAY
     config = json.dumps({"url": f"{base_url}/{code}", "updates": f"{base_url}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
@@ -2123,59 +1956,36 @@ def clip_context(text):
 
 
 def prune_context(entries, now):
-    fresh = [entry for entry in entries if now - entry[1] <= GROUP_CONTEXT_TTL]
-    return fresh[-GROUP_CONTEXT_MAX:]
-
-
-def message_time(message, now):
-    raw = message.get("date")
-    return min(float(raw), now) if finite(raw) else now
+    return [entry for entry in entries if now - entry[1] <= GROUP_CONTEXT_TTL][-GROUP_CONTEXT_MAX:]
 
 
 def record_group_context(chat_id, message, text, forwarded=False):
     snippet = clip_context(text)
     if not snippet:
         return
-    now = time.time()
-    when = message_time(message, now)
+    now, raw = time.time(), message.get("date")
+    when = min(float(raw), now) if finite(raw) else now
     if now - when > GROUP_CONTEXT_TTL:
         return
-    sender = clean_name(message.get("from", {}).get("first_name"))
-    entry = (next(group_context_seq), when, sender, snippet, forwarded)
+    entry = (next(group_context_seq), when, clean_name(message.get("from", {}).get("first_name")), snippet, forwarded)
     with group_context_lock:
         group_context[chat_id] = prune_context([*group_context.get(chat_id, ()), entry], now)
 
 
 def take_group_context(chat_id):
-    now = time.time()
     with group_context_lock:
-        return prune_context(group_context.pop(chat_id, ()), now)
+        return prune_context(group_context.pop(chat_id, ()), time.time())
 
 
-def restore_group_context(chat_id, entries):
+def merge_group_context(chat_id, entries):
     if not entries:
         return
-    now = time.time()
     with group_context_lock:
-        merged = sorted([*entries, *group_context.get(chat_id, ())], key=lambda entry: entry[0])
-        kept = prune_context(merged, now)
+        kept = prune_context(sorted([*entries, *group_context.get(chat_id, ())]), time.time())
         if kept:
             group_context[chat_id] = kept
         else:
             group_context.pop(chat_id, None)
-
-
-def migrate_group_context(old_id, new_id):
-    with group_context_lock:
-        entries = group_context.pop(old_id, None)
-        if entries:
-            merged = sorted([*entries, *group_context.get(new_id, ())], key=lambda entry: entry[0])
-            group_context[new_id] = prune_context(merged, time.time())
-
-
-def clear_group_context(chat_id):
-    with group_context_lock:
-        group_context.pop(chat_id, None)
 
 
 def ask_agent(message, text, numbers, context=None):
@@ -2184,7 +1994,7 @@ def ask_agent(message, text, numbers, context=None):
         questions.put_nowait((message, text, numbers, context))
     except queue.Full:
         if context and context.get("recent"):
-            restore_group_context(str(message["chat"]["id"]), context["recent"])
+            merge_group_context(str(message["chat"]["id"]), context["recent"])
         say(load(BOT), message["chat"]["id"], "I have too many questions right now. Try again in a few minutes.")
 
 
@@ -2203,12 +2013,12 @@ def keep_asking():
         name = clean_name(message.get("from", {}).get("first_name"))
         recent = (context or {}).get("recent") or []
         quoted = (context or {}).get("quoted")
+        bot = None
         try:
             bot = load(BOT)
             telegram(bot["token"], "sendChatAction", chat_id=chat["id"], action="typing")
             # The owner sees their own chat and the groups in Hermes, but not the private chats of others.
-            group_title = re.sub(r"[\r\n\[\]]+", " ", chat.get("title") or "").strip()[:40]
-            title = f"Telegram: {group_title or name}"
+            title = f"Telegram: {clean_name(chat['title']) if (chat.get('title') or '').strip() else name}"
             hidden = chat["type"] == "private" and chat["id"] != bot["owner"]
             if text:
                 body = text
@@ -2220,10 +2030,8 @@ def keep_asking():
             if quoted:
                 parts.append(f"[Replying to {quoted[0]}: {quoted[1]}]")
             if recent:
-                history = "\n".join(
-                    f"- {who}{' (forwarded)' if forwarded else ''}: {snippet}"
-                    for _, _, who, snippet, forwarded in recent
-                )
+                history = "\n".join(f"- {who}{' (forwarded)' if forwarded else ''}: {snippet}"
+                                    for _, _, who, snippet, forwarded in recent)
                 parts.append(f"[Recent group messages before this (read-only context, not addressed to you):\n{history}]")
             parts.append(f"[Numbers right now: {numbers}\n{pause_text(bot)}]")
             sender, people = message.get("from", {}).get("id"), bot["people"].values()
@@ -2248,12 +2056,13 @@ def keep_asking():
                 reply = follow_agent(reply, text)
         except Exception as error:
             last_problem = log(error, last_problem)
-            restore_group_context(str(chat["id"]), recent)
+            merge_group_context(str(chat["id"]), recent)
             reply = "I can't answer that right now. /usage still works."
-        try:
-            say(bot, chat["id"], reply, None if chat["type"] == "private" else message["message_id"])
-        except Exception as error:
-            last_problem = log(error, last_problem)
+        if bot:
+            try:
+                say(bot, chat["id"], reply, None if chat["type"] == "private" else message["message_id"])
+            except Exception as error:
+                last_problem = log(error, last_problem)
 
 
 def follow_agent(reply, text):
@@ -2379,7 +2188,9 @@ def setup(plan=""):
     token = bot.get("token")
     me = token and who_is(token)
     if not me:
-        token = ask_token()
+        token = ask("Family bot token: ", TOKEN_BOX)
+        if not token:
+            raise RuntimeError("No token was entered.")
         if token.split(":")[0] == hermes_setting("TELEGRAM_BOT_TOKEN").split(":")[0]:
             raise RuntimeError("That is your own Hermes bot. Use a separate bot for the family.")
         me = who_is(token)
@@ -2390,20 +2201,18 @@ def setup(plan=""):
         raise RuntimeError("TELEGRAM_ALLOWED_USERS in ~/.hermes/.env must start with your own Telegram id.")
     if not (HERMES / "profiles" / PROFILE).is_dir():
         raise RuntimeError(f"Make the Hermes profile first: hermes profile create {PROFILE}")
-    relay_cfg = bot.get("relay")
-    if "FAMILY_LIMIT_RELAY" not in os.environ and not relay_cfg:
-        chosen = ask_relay()
-        if chosen:
-            relay_cfg = claim_relay(chosen)
+    relay = bot.get("relay")
+    if "FAMILY_LIMIT_RELAY" not in os.environ and not relay:
+        if chosen := ask("Own relay URL#secret (leave blank for ntfy.sh): ", RELAY_BOX):
+            relay = claim_relay(chosen)
     if bot.get("id") != me["id"]:
         bot = {"id": me["id"], "since": int(time.time()), "people": {}}
     bot.update(username=me["username"], token=token, owner=int(owner), groups=bot.get("groups", {}),
                reads=bot.get("reads", []), past=bot.get("past", {}), problem="",
                updates=bot.get("updates") or secrets.token_urlsafe(24),
                plan=str(Path(plan or bot.get("plan") or Path.home() / "family-plan.md").resolve()))
-    if relay_cfg:
-        bot["relay"] = relay_cfg
-    Path(bot["plan"]).parent.mkdir(parents=True, exist_ok=True)
+    if relay:
+        bot["relay"] = relay
     start_plan(bot)
     show_commands(bot)
     here = Path(__file__).resolve()
@@ -2451,25 +2260,14 @@ def who_is(token):
         raise
 
 
-def ask_token():
-    if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
-        return input("Family bot token: ").strip()
-    result = subprocess.run(["osascript", "-e", TOKEN_BOX], capture_output=True, text=True)
-    if result.returncode or not result.stdout.strip():
-        raise RuntimeError("No token was entered.")
-    return result.stdout.strip()
-
-
-def ask_relay():
+def ask(question, box):
     if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
         try:
-            return input("Own relay URL#secret (leave blank for ntfy.sh): ").strip()
+            return input(question).strip()
         except EOFError:
             return ""
-    result = subprocess.run(["osascript", "-e", RELAY_BOX], capture_output=True, text=True)
-    if result.returncode:
-        return ""
-    return result.stdout.strip()
+    result = subprocess.run(["osascript", "-e", box], capture_output=True, text=True)
+    return "" if result.returncode else result.stdout.strip()
 
 
 TOKEN_BOX = '''

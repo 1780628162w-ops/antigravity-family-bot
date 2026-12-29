@@ -190,7 +190,7 @@ To fix something yourself, fork the repository, make the change, run the tests a
 - `family_limit.py`: the family bot, the quota messages and the split
 - `agent/SOUL.md`: the instructions for `family-agent`
 - `counter/family-counter.js`: the counter for each person's computers
-- `relay/`: optional self-hosted authenticated relay for Google Cloud Run + Firestore (`main.py`, `deploy.sh`, `smoke.py`, `firestore.rules`)
+- `relay/`: optional self-hosted authenticated relay for Google Cloud Run + Firestore (`main.py`, `deploy.sh`, `firestore.rules`)
 - `test/test_family_limit.py`, `test/test_relay.py`, `test/run_parallel.py`: the tests. Run them with `python3 test/run_parallel.py` (or `python3 -m unittest discover test`). They need Node.js.
 
 ## Contributors

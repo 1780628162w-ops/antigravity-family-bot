@@ -104,21 +104,23 @@ const background = (task) => spawn(process.execPath, [__filename, task], { detac
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
+// Takes a lock file, first breaking one older than staleMs that a crashed run left behind.
+function tryLock(lock, staleMs) {
+  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
+  try { if (Date.now() - fs.statSync(lock).mtimeMs > staleMs) fs.unlinkSync(lock); } catch {}
+  try { fs.closeSync(fs.openSync(lock, 'wx')); return true; } catch { return false; }
+}
+const unlock = (lock) => { try { fs.rmSync(lock, { force: true }); } catch {} };
+
 // Short file lock so concurrent hooks (e.g. PostInvocation + Stop + background check) never double-count the same chat.
+// Waiters give up after `ms`, but a lock is only broken after a minute, so a slow count() is never run twice at once.
 function withLock(name, ms, fn, fallback) {
   const lock = file(name), end = Date.now() + ms;
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  while (true) {
-    try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock); } catch {}
-    try { fs.closeSync(fs.openSync(lock, 'wx')); break; } catch {}
+  while (!tryLock(lock, 60000)) {
     if (Date.now() >= end) return fallback;
     Atomics.wait(SLEEP, 0, 0, 10);
   }
-  try {
-    return fn();
-  } finally {
-    try { fs.rmSync(lock, { force: true }); } catch {}
-  }
+  try { return fn(); } finally { unlock(lock); }
 }
 
 // ------------------------------------------------------------ Protobuf / SQLite gen_metadata
@@ -137,41 +139,25 @@ function pbVarint(buf, pos) {
 function pbFields(buf) {
   if (!Buffer.isBuffer(buf) || !buf.length) return null;
   const out = [];
-  let pos = 0;
-  while (pos < buf.length) {
-    const tagRes = pbVarint(buf, pos);
-    if (!tagRes) return null;
-    const tag = tagRes[0];
-    pos = tagRes[1];
-    const field = Number(tag >> 3n), wire = Number(tag & 7n);
+  for (let pos = 0; pos < buf.length;) {
+    const tag = pbVarint(buf, pos);
+    if (!tag) return null;
+    const field = Number(tag[0] >> 3n), wire = Number(tag[0] & 7n);
     if (field <= 0 || field > 536870911) return null;
-    if (wire === 0) {
-      const valRes = pbVarint(buf, pos);
-      if (!valRes) return null;
-      out.push([field, wire, valRes[0]]);
-      pos = valRes[1];
-    } else if (wire === 1) {
-      if (pos + 8 > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + 8)]);
-      pos += 8;
-    } else if (wire === 2) {
-      const lenRes = pbVarint(buf, pos);
-      if (!lenRes) return null;
-      const len = Number(lenRes[0]);
-      pos = lenRes[1];
-      if (!Number.isFinite(len) || len < 0 || pos + len > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + len)]);
-      pos += len;
-    } else if (wire === 5) {
-      if (pos + 4 > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + 4)]);
-      pos += 4;
-    } else {
-      return null;
-    }
+    const num = wire === 0 || wire === 2 ? pbVarint(buf, tag[1]) : [0n, tag[1]];
+    if (!num) return null;
+    pos = num[1];
+    if (wire === 0) { out.push([field, wire, num[0]]); continue; }
+    const len = wire === 2 ? Number(num[0]) : { 1: 8, 5: 4 }[wire]; // Other wire types are unknown.
+    if (len === undefined || pos + len > buf.length) return null;
+    out.push([field, wire, buf.subarray(pos, pos + len)]);
+    pos += len;
   }
   return out;
 }
+
+// The last value of a field, as protobuf reads a repeated singular field.
+const pbLast = (fields, field, wire = 2) => fields?.findLast(([f, w]) => f === field && w === wire)?.[2];
 
 const safeToken = (big) => (typeof big === 'bigint' && big >= 0n && big <= 1000000000n ? Number(big) : 0);
 const safeStr = (buf) => {
@@ -180,78 +166,29 @@ const safeStr = (buf) => {
   return /^[\x20-\x7e]+$/.test(s) ? s : '';
 };
 
-// Decodes token counts, served model ID, timestamp, step indices, and generation UUID from gen_metadata.data.
+// Decodes token counts, served model ID, timestamp and step indices from gen_metadata.data.
 // Never reads prompt or message content; returns null on unknown/corrupt bytes so callers fall back safely.
 function decodeGenMetadata(raw) {
-  const buf = Buffer.isBuffer(raw) ? raw : raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
-  const top = pbFields(buf);
-  if (!top) return null;
-  let chatBuf = null, genId = '';
-  const steps = [];
-  for (const [f, w, v] of top) {
-    if (f === 1 && w === 2) chatBuf = v;
-    else if (f === 2 && w === 0) {
-      const s = safeToken(v);
-      if (s >= 0) steps.push(s);
-    } else if (f === 2 && w === 2) {
-      let p = 0;
-      while (p < v.length) {
-        const r = pbVarint(v, p);
-        if (!r) break;
-        steps.push(Number(r[0]));
-        p = r[1];
-      }
-    } else if (f === 4 && w === 2) {
-      genId = safeStr(v);
-    }
-  }
-  if (!chatBuf) return null;
-  const chat = pbFields(chatBuf);
+  const top = pbFields(raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null);
+  const chat = pbFields(pbLast(top, 1));
   if (!chat) return null;
-  let usageBuf = null, m19 = '', m21 = '', m22 = '', tsMs = 0;
-  for (const [f, w, v] of chat) {
-    if (f === 4 && w === 2) usageBuf = v;
-    else if (f === 19 && w === 2) m19 = safeStr(v) || m19;
-    else if (f === 21 && w === 2) m21 = safeStr(v) || m21;
-    else if (f === 22 && w === 2) m22 = safeStr(v) || m22;
-    else if (f === 9 && w === 2) {
-      const sub9 = pbFields(v);
-      if (sub9) {
-        for (const [sf, sw, sv] of sub9) {
-          if (sf === 4 && sw === 2) {
-            const tsFields = pbFields(sv);
-            if (tsFields) {
-              let sec = 0n, nanos = 0n;
-              for (const [tf, tw, tv] of tsFields) {
-                if (tf === 1 && tw === 0) sec = tv;
-                else if (tf === 2 && tw === 0) nanos = tv;
-              }
-              const ms = Number(sec) * 1000 + Math.floor(Number(nanos) / 1e6);
-              if (ms >= MIN_VALID_TS && ms <= Date.now() + 300000) tsMs = ms;
-            }
-          }
-        }
-      }
-    }
+  const text = (field) => chat.reduce((s, [f, w, v]) => (f === field && w === 2 && safeStr(v)) || s, '');
+  const model = text(19) || text(21) || text(22);
+  const usageBuf = pbLast(chat, 4);
+  const usage = usageBuf ? pbFields(usageBuf) : [];
+  if (!usage || (!usageBuf && !model)) return null;
+  const time = pbFields(pbLast(pbFields(pbLast(chat, 9)), 4));
+  const ms = Number(pbLast(time, 1, 0) ?? 0n) * 1000 + Math.floor(Number(pbLast(time, 2, 0) ?? 0n) / 1e6);
+  const steps = [];
+  const addStep = (big) => { const n = Number(big); if (Number.isSafeInteger(n)) steps.push(n); };
+  for (const [f, w, v] of top) {
+    if (f === 2 && w === 0) addStep(v);
+    else if (f === 2 && w === 2) for (let p = 0, r; p < v.length && (r = pbVarint(v, p)); p = r[1]) addStep(r[0]); // Packed.
   }
-  const model = m19 || m21 || m22 || '';
-  if (!usageBuf) return model ? { model, input: 0, rawInput: 0, cached: 0, output: 0, ts: tsMs, steps, genId, hasUsage: false } : null;
-  const usage = pbFields(usageBuf);
-  if (!usage) return null;
-  let input = 0, output = 0, cacheWrite = 0, cached = 0, thinking = 0;
-  for (const [f, w, v] of usage) {
-    if (w !== 0) continue;
-    if (f === 2) input = safeToken(v);
-    else if (f === 3) output = safeToken(v);
-    else if (f === 4) cacheWrite = safeToken(v);
-    else if (f === 5) cached = safeToken(v);
-    else if (f === 9) thinking = safeToken(v);
-  }
-  if (!output && thinking > 0) output = thinking;
-  const rawInput = input;
-  input += cacheWrite;
-  const hasUsage = (input > 0 || cached > 0 || output > 0);
-  return { model, input, rawInput, cached, output, ts: tsMs, steps, genId, hasUsage };
+  const token = (field) => safeToken(pbLast(usage, field, 0));
+  const rawInput = token(2), input = rawInput + token(4), cached = token(5), output = token(3) || token(9);
+  const ts = ms >= MIN_VALID_TS && ms <= Date.now() + 300000 ? ms : 0;
+  return { model, input, rawInput, cached, output, ts, steps, hasUsage: input > 0 || cached > 0 || output > 0 };
 }
 
 function withDb(db, fn, fallback = null) {
@@ -303,31 +240,24 @@ function maxGenIdx(db) {
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
 const chatKey = (id) => String(id || 'none').replace(/[^\w-]/g, '') || 'none';
 const place = (id) => file('chat-' + chatKey(id));
-const counts = (id) => ({
-  end: 0, line: null, step: -1, genIdx: -1, genIds: [], steps: [], stepTs: [], genSigs: [], trSigs: [],
-  sawTokens: false, file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))),
-});
+const CURSOR = { end: 0, line: null, step: -1, genIdx: -1, stepTs: [], genSigs: [], trSigs: [], sawTokens: false, file: '', since: 0, last: 0, counted: 0, blank: 0 };
+const counts = (id) => ({ ...CURSOR, ...parse(read(place(id))) });
 const SIG_WINDOW_MS = 600000;
 const tokenSig = (inp, cached, out) => `${inp},${cached},${out}`;
 function takeSig(bag, ts, a, b, matchSteps = null) {
-  for (let i = 0; i < bag.length; i++) {
-    const [bt, ba, bb, bSteps] = bag[i];
-    if (Math.abs(ts - bt) > SIG_WINDOW_MS) continue;
-    if (ba !== a && ba !== b && bb !== a && bb !== b) continue;
-    if (matchSteps !== null) {
-      const steps = Array.isArray(bSteps) ? bSteps : [];
-      if (steps.length && !matchSteps.some((s) => steps.includes(s))) continue;
-    }
-    bag.splice(i, 1);
-    return true;
-  }
-  return false;
+  const i = bag.findIndex(([bt, ba, bb, steps]) => Math.abs(ts - bt) <= SIG_WINDOW_MS && [ba, bb].some((s) => s === a || s === b)
+    && !(matchSteps && steps?.length && !matchSteps.some((s) => steps.includes(s))));
+  return i >= 0 && bag.splice(i, 1).length > 0;
 }
-const tokenNums = (row) => (row && typeof row === 'object' ? [row.input_tokens, row.cache_read_tokens, row.output_tokens] : []);
-const hasTokenFields = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
-const hasTokens = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n > 0);
-const parseRow = (line) => (line.includes('_tokens"') ? parse(line) : null);
-const hashId = (text) => crypto.createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
+const tokenNums = (row) => [row.input_tokens, row.cache_read_tokens, row.output_tokens].filter(Number.isFinite);
+const hasTokenFields = (row) => tokenNums(row).some((n) => n >= 0);
+const hasTokens = (row) => tokenNums(row).some((n) => n > 0);
+const parseRow = (line) => { const row = line.includes('_tokens"') && parse(line); return row && typeof row === 'object' ? row : null; };
+const linesOf = (buf) => { const nl = buf.lastIndexOf(0x0a); return nl < 0 ? [] : buf.subarray(0, nl).toString('utf8').split('\n'); };
+// The byte just after the first n lines, found in the raw bytes so that odd UTF-8 can't shift it.
+const afterLine = (buf, n) => { let at = 0; while (n-- > 0) at = buf.indexOf(0x0a, at) + 1; return at; };
+const jsonls = (dir) => list(dir).filter((f) => f.isFile() && f.name.endsWith('.jsonl'));
+const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
 
 function fullTranscript(chat) {
   if (chat) {
@@ -335,7 +265,7 @@ function fullTranscript(chat) {
     const full = path.join(dir, 'transcript_full.jsonl');
     if (changed(full)) return full;
     const chunks = path.join(dir, 'chunks', 'transcript_full');
-    if (!changed(chat) && list(chunks).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return chunks;
+    if (!changed(chat) && jsonls(chunks).length) return chunks;
   }
   return chat || '';
 }
@@ -346,8 +276,7 @@ function readFileSlice(fullPath, start, len) {
   try {
     fd = fs.openSync(fullPath, 'r');
     const buf = Buffer.allocUnsafe(len);
-    const got = fs.readSync(fd, buf, 0, len, start);
-    return got === len ? buf : buf.subarray(0, got);
+    return buf.subarray(0, fs.readSync(fd, buf, 0, len, start));
   } catch {
     return Buffer.alloc(0);
   } finally {
@@ -355,108 +284,85 @@ function readFileSlice(fullPath, start, len) {
   }
 }
 
-// Reads only [fromByte, min(total, limitByte)) of a transcript file or sorted chunk folder.
+// Reads only [fromByte, min(total, limitByte)) of a transcript file or sorted chunk folder (a file is a folder of one).
 function readTranscriptRange(chat, fromByte = 0, limitByte = Infinity) {
-  if (!chat) return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
+  let files = [];
   try {
     const st = fs.statSync(chat);
-    if (!st.isDirectory()) {
-      const total = st.size;
-      const shrunk = total > 0 && fromByte > total;
-      const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
-      const endByte = Math.min(total, limitByte);
-      const buf = endByte > startByte ? readFileSlice(chat, startByte, endByte - startByte) : Buffer.alloc(0);
-      return { total, startByte, buf, shrunk };
-    }
-    const files = list(chat).filter((f) => f.isFile() && f.name.endsWith('.jsonl')).map((f) => f.name).sort()
-      .map((name) => {
-        const fullPath = path.join(chat, name);
-        try { return { fullPath, size: fs.statSync(fullPath).size }; } catch { return { fullPath, size: 0 }; }
-      });
-    const total = files.reduce((s, f) => s + f.size, 0);
-    const shrunk = total > 0 && fromByte > total;
-    const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
-    const endByte = Math.min(total, limitByte);
-    if (endByte <= startByte) return { total, startByte, buf: Buffer.alloc(0), shrunk };
-    const parts = [];
-    let offset = 0;
-    for (const f of files) {
-      const next = offset + f.size;
-      if (next > startByte && offset < endByte) {
-        const relStart = Math.max(0, startByte - offset);
-        const relEnd = Math.min(f.size, endByte - offset);
-        parts.push(readFileSlice(f.fullPath, relStart, relEnd - relStart));
-      }
-      offset = next;
-    }
-    return { total, startByte, buf: parts.length === 1 ? parts[0] : Buffer.concat(parts), shrunk };
-  } catch {
-    return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
+    files = st.isDirectory()
+      ? jsonls(chat).map((f) => path.join(chat, f.name)).sort().map((p) => ({ p, size: size(p) }))
+      : [{ p: chat, size: st.size }];
+  } catch {}
+  const total = files.reduce((s, f) => s + f.size, 0);
+  const shrunk = total > 0 && fromByte > total;
+  const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
+  const endByte = Math.min(total, limitByte);
+  const parts = [];
+  let offset = 0;
+  for (const f of files) {
+    const from = Math.max(startByte, offset), to = Math.min(endByte, offset + f.size);
+    if (to > from) parts.push(readFileSlice(f.p, from - offset, to - from));
+    offset += f.size;
   }
+  return { total, startByte, buf: parts.length === 1 ? parts[0] : Buffer.concat(parts), shrunk };
 }
 
 function findDbForChat(chatPath, id) {
-  if (chatPath && id) {
+  if (!id) return '';
+  if (chatPath) {
     const norm = path.resolve(chatPath);
-    const marker = path.sep + 'brain' + path.sep + id + path.sep;
-    const idx = norm.lastIndexOf(marker);
-    if (idx > 0) {
-      const candidate = path.join(norm.slice(0, idx), 'conversations', id + '.db');
-      if (changed(candidate)) return candidate;
-    }
+    const idx = norm.lastIndexOf(path.sep + 'brain' + path.sep + id + path.sep);
+    const candidate = idx > 0 && path.join(norm.slice(0, idx), 'conversations', id + '.db');
+    if (candidate && changed(candidate)) return candidate;
   }
-  if (id) {
-    for (const root of conversationRoots()) {
-      const candidate = path.join(root.dir, 'conversations', id + '.db');
-      if (changed(candidate)) return candidate;
-    }
-  }
-  return '';
+  return conversationRoots().map((root) => path.join(root.dir, 'conversations', id + '.db')).find(changed) || '';
 }
 
 // Saves the numbers of new requests as [time, model, input, cached, output].
 // Reads SQLite gen_metadata protobuf first when available (getting exact served model + billed tokens),
 // and falls back to transcript_full.jsonl (including chunked logs) with strict cross-source dedup.
 function count(event, model, opts = {}) {
-  const key = chatKey(event.conversationId);
+  const id = event.conversationId, key = chatKey(id);
   return withLock('count-' + key + '.lock', 2000, () => {
     const chat = fullTranscript(event.transcriptPath);
-    const db = opts.db || findDbForChat(chat, event.conversationId);
-    const saved = parse(read(place(event.conversationId)));
-    const known = counts(event.conversationId);
+    const db = opts.db || findDbForChat(chat, id);
+    const saved = parse(read(place(id)));
+    const known = { ...CURSOR, ...saved };
     let migrated = false;
     if (!saved || !Number.isInteger(saved.genIdx)) {
       const seen = load('chats.json');
-      const entry = seen[event.conversationId] || seen[key];
-      if (entry && Number.isInteger(entry.genIdx)) {
-        known.genIdx = entry.genIdx;
-        migrated = true;
-      } else if (saved || entry) {
-        known.genIdx = maxGenIdx(db);
-        migrated = true;
-      }
+      const entry = seen[id] || seen[key];
+      if (entry && Number.isInteger(entry.genIdx)) known.genIdx = entry.genIdx;
+      else if (saved || entry) known.genIdx = maxGenIdx(db);
+      migrated = Boolean(saved || entry);
     }
     const installSince = Number(read(file('since'))) || 0;
     const maxTime = Number(opts.maxTime) || 0;
     const switched = Boolean(known.file && chat && known.file !== chat);
+    // known.step is a monotonic high-water mark (assumes step indices arrive in order; earlier out-of-order steps are skipped).
+    const see = (steps) => { for (const s of steps) if (s > known.step) known.step = s; };
+    const stepTimes = new Map(known.stepTs);
+    // Remembers when each step happened, and whether the transcript has token fields at all.
+    const note = (row) => {
+      const ts = Date.parse(row.created_at);
+      if (Number.isFinite(row.step_index) && ts) stepTimes.set(row.step_index, ts);
+      if (hasTokenFields(row) && (ts || Date.now()) >= installSince) known.sawTokens = true;
+      return ts;
+    };
 
     let baseLine = Number.isInteger(known.line) ? known.line : 0;
-    let fromByte = switched ? 0 : (Number(known.end) || 0);
+    const fromByte = switched ? 0 : Number(known.end) || 0;
     // One-time bootstrap for legacy cursors that saved byte `end` without `line`/`step`.
     if (!switched && known.line === null && fromByte > 0) {
       const probe = readTranscriptRange(chat, 0, fromByte);
       if (probe.total > 0 && fromByte <= probe.total) {
-        const prefixText = probe.buf.toString('utf8');
-        const prefixLines = prefixText.split('\n');
-        baseLine = prefixLines.length - 1;
+        const prefix = linesOf(probe.buf);
+        baseLine = prefix.length;
         if (known.step < 0) {
-          for (let i = 0; i < baseLine; i++) {
-            const row = parseRow(prefixLines[i]);
-            if (!row) continue;
-            if (hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince) known.sawTokens = true;
+          for (const row of prefix.map(parseRow).filter(Boolean)) {
+            const ts = note(row);
             if (!hasTokens(row)) continue;
-            if (Number.isFinite(row.step_index)) known.step = Math.max(known.step, row.step_index);
-            const ts = Date.parse(row.created_at);
+            see(Number.isFinite(row.step_index) ? [row.step_index] : []);
             if (ts) known.last = Math.max(known.last, ts);
           }
         }
@@ -464,179 +370,104 @@ function count(event, model, opts = {}) {
     }
 
     const tail = readTranscriptRange(chat, fromByte);
-    const shrunk = tail.shrunk;
-    if (switched || shrunk) {
+    const reset = switched || tail.shrunk;
+    if (reset) {
       baseLine = 0;
       known.sawTokens = false;
       if (known.last) known.since = Math.max(known.since, known.last + 1);
     }
-    const lastNl = tail.buf.lastIndexOf(0x0a);
-    const complete = lastNl >= 0 ? tail.buf.subarray(0, lastNl).toString('utf8') : '';
-    const newLines = lastNl >= 0 ? complete.split('\n') : [];
-
-    // Seed step -> created_at map from persisted recent steps + new transcript lines; only read full file on a cache miss.
-    const stepTimeMap = new Map(Array.isArray(known.stepTs) ? known.stepTs : []);
-    for (const line of newLines) {
-      const row = parseRow(line);
-      if (!row) continue;
-      const ts = Date.parse(row.created_at);
-      if (Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
-      if (hasTokenFields(row) && (ts || Date.now()) >= installSince) known.sawTokens = true;
-    }
+    const newLines = linesOf(tail.buf);
+    const newRows = newLines.map(parseRow);
+    newRows.forEach((row) => row && note(row));
 
     const gen = db ? readGenRows(db, known.genIdx) : null;
-    if (gen && gen.rows.some((g) => !g.ts && g.steps.some((s) => !stepTimeMap.has(s))) && tail.startByte > 0) {
-      const full = readTranscriptRange(chat, 0, tail.startByte);
-      const nl = full.buf.lastIndexOf(0x0a);
-      if (nl >= 0) {
-        for (const line of full.buf.subarray(0, nl).toString('utf8').split('\n')) {
-          const row = parseRow(line);
-          const ts = row && Date.parse(row.created_at);
-          if (row && Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
-        }
+    const genRows = gen ? gen.rows : [];
+    // Only a gen row without its own time and an unknown step needs the older part of the transcript.
+    if (tail.startByte > 0 && genRows.some((g) => !g.ts && g.steps.some((s) => !stepTimes.has(s)))) {
+      for (const row of linesOf(readTranscriptRange(chat, 0, tail.startByte).buf).map(parseRow)) {
+        const ts = row && Date.parse(row.created_at);
+        if (row && Number.isFinite(row.step_index) && ts) stepTimes.set(row.step_index, ts);
       }
     }
-    const stepModelMap = new Map();
-    if (gen && gen.rows.length) {
-      for (const g of gen.rows) {
-        if (g.model) for (const s of g.steps) stepModelMap.set(s, g.model);
-      }
-    }
-
-    const seenGenIds = new Set(Array.isArray(known.genIds) ? known.genIds : []);
-    const seenSteps = new Set(Array.isArray(known.steps) ? known.steps : []);
-    const genSigs = Array.isArray(known.genSigs) ? known.genSigs.slice() : [];
-    const trSigs = Array.isArray(known.trSigs) ? known.trSigs.slice() : [];
+    const stepModel = new Map(genRows.flatMap((g) => (g.model ? g.steps.map((s) => [s, g.model]) : [])));
+    const specific = (name) => (name && !GENERIC_MODEL.test(name) ? name : '');
+    const genSigs = known.genSigs.slice(), trSigs = known.trSigs.slice();
     const rows = [];
     let genChanged = false;
 
     // 1. Primary source: SQLite gen_metadata protobuf rows (exact served model, retries, subagents, IDE).
-    if (gen && gen.rows.length) {
-      const dbAt = Math.max(changed(db + '-wal'), changed(db)) || Date.now();
-      let newGenIdx = known.genIdx;
-      for (const g of gen.rows) {
-        const stepTs = g.steps.map((s) => stepTimeMap.get(s)).find(Boolean);
-        const ts = g.ts || stepTs || dbAt;
-        if (maxTime && ts > maxTime) break; // Leave fresh active-chat rows for hooks first.
-        newGenIdx = Math.max(newGenIdx, g.idx);
-        genChanged = true;
-        if (!g.hasUsage) continue;
-        if (ts < installSince) {
-          for (const s of g.steps) {
-            seenSteps.add(s);
-            if (s > known.step) known.step = s;
-          }
-          continue;
-        }
-        const gid = g.genId ? hashId(g.genId) : '';
-        if (gid && seenGenIds.has(gid)) continue;
-        const rawSig = tokenSig(g.rawInput, g.cached, g.output);
-        const fullSig = tokenSig(g.input, g.cached, g.output);
-        if (g.steps.length && g.steps.every((s) => seenSteps.has(s) || (known.step >= 0 && s <= known.step))) {
-          takeSig(trSigs, ts, rawSig, fullSig, g.steps);
-          if (gid) seenGenIds.add(gid);
-          continue; // Already counted via transcript before SQLite flushed.
-        }
-        if (takeSig(trSigs, ts, rawSig, fullSig)) {
-          if (gid) seenGenIds.add(gid);
-          for (const s of g.steps) {
-            seenSteps.add(s);
-            if (s > known.step) known.step = s;
-          }
-          continue; // Already counted via transcript (missing or +1 shifted step_index).
-        }
-        const resolved = g.model || (!GENERIC_MODEL.test(model) ? model : '') || gen.lastModel || model;
-        rows.push([ts, resolved, g.input, g.cached, g.output]);
-        genSigs.push([ts, rawSig, fullSig, g.steps]);
-        if (gid) seenGenIds.add(gid);
-        for (const s of g.steps) {
-          seenSteps.add(s);
-          if (s > known.step) known.step = s;
-        }
+    const dbAt = genRows.length ? Math.max(changed(db + '-wal'), changed(db)) || Date.now() : 0;
+    for (const g of genRows) {
+      const ts = g.ts || g.steps.map((s) => stepTimes.get(s)).find(Boolean) || dbAt;
+      if (maxTime && ts > maxTime) break; // Leave fresh active-chat rows for hooks first.
+      known.genIdx = Math.max(known.genIdx, g.idx);
+      genChanged = true;
+      if (!g.hasUsage) continue;
+      if (ts < installSince) { see(g.steps); continue; }
+      const rawSig = tokenSig(g.rawInput, g.cached, g.output);
+      const fullSig = tokenSig(g.input, g.cached, g.output);
+      if (g.steps.length && g.steps.every((s) => s <= known.step)) {
+        takeSig(trSigs, ts, rawSig, fullSig, g.steps);
+        continue; // Already counted via transcript before SQLite flushed.
       }
-      known.genIdx = newGenIdx;
+      see(g.steps);
+      if (takeSig(trSigs, ts, rawSig, fullSig)) continue; // Already counted via transcript (missing or +1 shifted step_index).
+      rows.push([ts, g.model || specific(model) || gen.lastModel || model, g.input, g.cached, g.output]);
+      genSigs.push([ts, rawSig, fullSig, g.steps]);
     }
 
     // 2. Fallback / secondary source: newly appended transcript lines, skipping steps covered by gen_metadata.
     const minTime = Math.max(known.since, installSince);
-    let processedNew = 0;
-    let processedBytes = 0;
-    let deferredFresh = false;
+    let done = newLines.length;
     for (let i = 0; i < newLines.length; i++) {
-      const lineBytes = Buffer.byteLength(newLines[i], 'utf8') + 1;
-      const row = parseRow(newLines[i]);
-      if (!row || !hasTokens(row)) {
-        processedNew = i + 1;
-        processedBytes += lineBytes;
-        continue;
-      }
+      const row = newRows[i];
+      if (!row || !hasTokens(row)) continue;
       const ts = Date.parse(row.created_at);
       const effTs = ts || Date.now();
-      if (maxTime && effTs > maxTime) {
-        deferredFresh = true;
-        break; // Stop advancing cursor so hooks or the next scan can process fresh lines.
-      }
-      processedNew = i + 1;
-      processedBytes += lineBytes;
+      if (maxTime && effTs > maxTime) { done = i; break; } // Stop advancing cursor so hooks or the next scan can process fresh lines.
       const rawIn = Math.max(0, Number(row.input_tokens) || 0);
-      const cacheWrite = Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
-      const fullIn = rawIn + cacheWrite;
+      const fullIn = rawIn + Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
       const cached = Math.max(0, Number(row.cache_read_tokens) || 0);
       const out = Math.max(0, Number(row.output_tokens) || 0);
-      const trRawSig = tokenSig(rawIn, cached, out);
-      const trFullSig = tokenSig(fullIn, cached, out);
-      if (Number.isFinite(row.step_index)) {
+      const rawSig = tokenSig(rawIn, cached, out), fullSig = tokenSig(fullIn, cached, out);
+      const step = Number.isFinite(row.step_index) ? row.step_index : null;
+      if (step !== null) {
         if (effTs < installSince) continue;
-        if (row.step_index <= known.step || seenSteps.has(row.step_index)) {
-          takeSig(genSigs, effTs, trRawSig, trFullSig, [row.step_index]);
-          continue;
-        }
-        known.step = row.step_index;
-        seenSteps.add(row.step_index);
-      } else {
-        if (ts ? ts < minTime : (switched || shrunk) || Date.now() < minTime) continue;
+        if (step <= known.step) { takeSig(genSigs, effTs, rawSig, fullSig, [step]); continue; }
+        known.step = step;
+      } else if (ts ? ts < minTime : reset || Date.now() < minTime) {
+        continue;
       }
-      if (takeSig(genSigs, effTs, trRawSig, trFullSig)) continue;
+      if (takeSig(genSigs, effTs, rawSig, fullSig)) continue;
       const rawModel = String(row.model || '');
-      const enriched = (!rawModel || GENERIC_MODEL.test(rawModel))
-        ? ((Number.isFinite(row.step_index) && stepModelMap.get(row.step_index))
-          || (gen && gen.lastModel) || (!GENERIC_MODEL.test(model) ? model : '') || rawModel || model)
-        : rawModel;
-      rows.push([effTs, enriched, fullIn, cached, out]);
-      trSigs.push([effTs, trRawSig, trFullSig, Number.isFinite(row.step_index) ? [row.step_index] : []]);
+      const resolved = specific(rawModel) || stepModel.get(step) || (gen && gen.lastModel) || specific(model) || rawModel || model;
+      rows.push([effTs, resolved, fullIn, cached, out]);
+      trSigs.push([effTs, rawSig, fullSig, step === null ? [] : [step]]);
     }
     if (tail.total > 0) {
-      known.end = deferredFresh ? (tail.startByte + processedBytes) : (lastNl >= 0 ? tail.startByte + lastNl + 1 : tail.startByte);
-      known.line = baseLine + processedNew;
+      known.end = tail.startByte + afterLine(tail.buf, done);
+      known.line = baseLine + done;
       known.file = chat;
     }
 
     known.counted += rows.length;
-    if (tail.total > 0 && (rows.length || (!switched && !shrunk && saved && saved.sawTokens === undefined && known.counted > 0))) {
-      known.sawTokens = true;
-    }
-    for (const row of rows) if (row[0] > known.last) known.last = row[0];
-    known.genIds = [...seenGenIds].slice(-200);
-    known.steps = [...seenSteps].slice(-200);
-    known.stepTs = [...stepTimeMap].slice(-60);
+    if (tail.total > 0 && (rows.length || (!reset && saved && saved.sawTokens === undefined && known.counted > 0))) known.sawTokens = true;
+    for (const row of rows) known.last = Math.max(known.last, row[0]);
+    known.stepTs = [...stepTimes].slice(-60);
     const sigCutoff = Math.max(Date.now(), known.last) - SIG_WINDOW_MS;
     known.genSigs = genSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
     known.trSigs = trSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
 
     // Without numbers in either source, count the request itself so the bot detects schema changes.
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !(gen && gen.rows.some((r) => r.hasUsage))
-        && !(tail.total > 0 && known.sawTokens)) {
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !genRows.some((r) => r.hasUsage) && !(tail.total > 0 && known.sawTokens)) {
       rows.push([Date.now(), model, 0, 0, 0]);
       known.blank++;
     }
-    if (rows.length) {
-      const queued = withLock('queue.lock', 2000, () => {
-        fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
-        return true;
-      }, false);
-      if (!queued) return -1;
-    }
-    if (tail.total > 0 || rows.length || genChanged || migrated) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
+    if (rows.length && !withLock('queue.lock', 2000, () => {
+      fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
+      return true;
+    }, false)) return -1;
+    if (tail.total > 0 || rows.length || genChanged || migrated) fs.writeFileSync(place(id), JSON.stringify(known));
     return rows.length;
   }, -1);
 }
@@ -713,8 +544,7 @@ function changedPath(p) {
   try {
     const st = fs.statSync(p);
     if (!st.isDirectory()) return st.mtimeMs;
-    return list(p).filter((f) => f.isFile() && f.name.endsWith('.jsonl'))
-      .reduce((max, f) => Math.max(max, changed(path.join(p, f.name))), st.mtimeMs);
+    return jsonls(p).reduce((max, f) => Math.max(max, changed(path.join(p, f.name))), st.mtimeMs);
   } catch {
     return 0;
   }
@@ -747,7 +577,7 @@ function transcript(folder, depth = 0) {
   }
   for (const sub of [path.join('chunks', 'transcript_full'), path.join('chunks', 'transcript')]) {
     const dir = path.join(folder, sub);
-    if (list(dir).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return dir;
+    if (jsonls(dir).length) return dir;
   }
   if (depth < 4) {
     for (const dir of list(folder).filter((f) => f.isDirectory() && f.name !== 'chunks')) {
@@ -817,18 +647,20 @@ function compare() {
   return late;
 }
 
+// Use or news that the relay has not got yet.
+const pending = () => read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt'))
+  || read(file('reported')) !== about();
+
 async function check() {
   const lock = file('check.lock');
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  try { if (Date.now() - fs.statSync(lock).mtimeMs > 180000) fs.unlinkSync(lock); } catch {}
-  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; }
+  if (!tryLock(lock, 180000)) return;
   let needSend = false, fast = false, handoff = false;
   try {
     fs.writeFileSync(file('checked'), '');
     const dueSync = !SYNC_MS || (Date.now() - changed(file('synced')) >= SYNC_MS);
     if (dueSync) {
       if (await update().catch(() => {})) {
-        try { fs.rmSync(lock, { force: true }); } catch {}
+        unlock(lock);
         handoff = true;
         background('updated');
         return; // First, because an update can repair whatever is wrong below.
@@ -838,10 +670,9 @@ async function check() {
     }
     const late = compare();
     fast = late > 0;
-    needSend = Boolean(late || read(file('waiting.txt')) || read(file('sending.txt'))
-      || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
+    needSend = Boolean(late || pending());
   } finally {
-    if (!handoff) try { fs.rmSync(lock, { force: true }); } catch {}
+    if (!handoff) unlock(lock);
   }
   if (needSend) await sendWaiting(fast);
 }
@@ -976,20 +807,15 @@ async function waitDelay(targetMs, flushMs) {
 // Waits briefly to coalesce rapid bursts, then sends all waiting use in one go (fast ~15s debounce on Stop/check).
 async function sendWaiting(fast = false) {
   const lock = file('send.lock');
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  if (fast) {
-    try { fs.writeFileSync(file('flush'), ''); } catch {}
-  }
-  try { if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock); } catch {}
-  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; } // Another one is already waiting (and will observe flush).
+  if (fast) try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(file('flush'), ''); } catch {}
+  if (!tryLock(lock, SLOW_MS + 90000)) return; // Another one is already waiting (and will observe flush).
+  const dailyCap = relayBase ? 2000 : 180, fastCap = relayBase ? 2000 : 220;
   try {
     do {
       const today = new Date().toISOString().slice(0, 10);
       const [day, sent] = read(file('sent')).split(' ');
       const already = day === today ? Number(sent) || 0 : 0;
       await getPause(30000).catch(() => {});
-      const dailyCap = relayBase ? 2000 : 180;
-      const fastCap = relayBase ? 2000 : 220;
       const delay = already < dailyCap ? BATCH_MS : SLOW_MS;
       const fastDelay = already < fastCap ? FLUSH_MS : SLOW_MS;
       await waitDelay(delay, fastDelay);
@@ -1007,11 +833,11 @@ async function sendWaiting(fast = false) {
       fs.writeFileSync(file('reported'), now);
       fs.writeFileSync(file('sending.txt'), rows.slice(ROWS).map((row) => row + '\n').join(''));
       fs.writeFileSync(file('sent'), today + ' ' + (already + 1));
-    } while (read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
+    } while (pending());
   } catch {
     // Not sent. The numbers stay in sending.txt and go with the next request.
   } finally {
-    try { fs.rmSync(lock, { force: true }); } catch {}
+    unlock(lock);
   }
 }
 
