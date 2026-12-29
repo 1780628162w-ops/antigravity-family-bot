@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -59,7 +60,8 @@ CHATS = FOLDER / "chats.json"  # The Hermes chat of each Telegram chat. Written 
 LOG = FOLDER / "bot.log"
 SERVICE = "family-limit.bot"
 TELEGRAM = os.environ.get("FAMILY_LIMIT_TELEGRAM") or "https://api.telegram.org"
-RELAY = os.environ.get("FAMILY_LIMIT_RELAY") or "https://ntfy.sh"  # Carries the counts to this computer.
+DEFAULT_RELAY = "https://ntfy.sh"
+RELAY = (os.environ.get("FAMILY_LIMIT_RELAY") or DEFAULT_RELAY).rstrip("/")  # Carries the counts to this computer.
 TITLE = "Our Antigravity family plan"
 PROS = 20  # Every Pro is one twentieth of the weekly plan.
 QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}  # Only weekly quotas; 5-hour limits are never counted.
@@ -322,7 +324,7 @@ def check():
         watch_counters(use, bot)
         deliver(bot, use)
         ask_release(use, bot)
-        pause_people(use, bot["people"], bot.get("pausing", True))
+        pause_people(use, bot["people"], bot.get("pausing", True), bot=bot)
         offer_release(use, bot)
         save(USE, use)
         # The agent reads this in the Hermes app, where it can't reach the bot's own folder.
@@ -383,24 +385,71 @@ def add_tokens(person, quota, model, counts):
     week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), counts)]
 
 
-def collect(bot, use):
-    """Adds the use that the counters have reported since the last run.
+def clean_relay_url(url):
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("Relay URL must start with https:// (or http:// for local tests).")
+    return url
 
-    Each person's code is also the name of their own topic on the relay.
-    """
-    if not bot["people"]:
-        return
-    last = use.get("last", {"time": bot["since"], "ids": []})
-    try:
-        with urllib.request.urlopen(f"{RELAY}/{','.join(bot['people'])}/json?poll=1&since={last['time']}",
-                                    timeout=30) as response:
-            messages = [json.loads(line) for line in response]
-    except OFFLINE:
-        return  # The next run gets them.
-    now = time.time()
-    if now - use.get("heard", now) > DAY / 2:
-        use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
-    use["heard"] = now
+
+def active_relay(bot=None):
+    """Returns (base_url, token) with precedence: FAMILY_LIMIT_RELAY env > bot['relay'] > ntfy.sh."""
+    saved = (bot or {}).get("relay") if isinstance(bot, dict) else None
+    saved_url = saved.get("url", "").rstrip("/") if isinstance(saved, dict) else ""
+    saved_tok = saved.get("token", "") if isinstance(saved, dict) else ""
+    env_url = (os.environ.get("FAMILY_LIMIT_RELAY") or "").strip().rstrip("/")
+    env_tok = (os.environ.get("FAMILY_LIMIT_RELAY_TOKEN") or "").strip()
+    if env_url:
+        tok = env_tok or (saved_tok if env_url == saved_url else "")
+        return env_url, tok
+    if saved_url:
+        return saved_url, saved_tok
+    return DEFAULT_RELAY, ""
+
+
+def relay_headers(token=""):
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def relay_post(base_url, topic, text, token="", wait=30):
+    return post(f"{base_url}/{topic}", text.encode("utf-8"), "text/plain; charset=utf-8",
+                wait=wait, headers=relay_headers(token))
+
+
+def relay_poll(base_url, topics, since, token="", wait=30):
+    request = urllib.request.Request(
+        f"{base_url}/{','.join(topics)}/json?poll=1&since={since}",
+        headers=relay_headers(token),
+    )
+    with urllib.request.urlopen(request, timeout=wait) as response:
+        return [json.loads(line) for line in response if line.strip()]
+
+
+def sync_relay_move(bot, use, base_url, now):
+    """Starts a direct per-computer move when the bot switches to a new relay URL."""
+    prev_url = use.get("relay")
+    if prev_url is None and (use.get("last") or use.get("people")) and base_url != DEFAULT_RELAY:
+        prev_url = DEFAULT_RELAY
+    if prev_url and prev_url != base_url:
+        codes = [code for code in bot["people"] if use.get("people", {}).get(code, {}).get("counter")]
+        for person in use.get("people", {}).values():
+            person.pop("pause", None)
+            for comp in person.get("computers", {}).values():
+                comp["moved"] = False
+        old_last = use.get("last", {"time": bot["since"], "ids": []})
+        use["last"] = {"time": max(0, int(now) - DAY // 2), "ids": []}
+        use["offered"] = [0, 0]
+        if codes:
+            use["move"] = {"from": prev_url, "codes": codes, "final_read": [], "last": old_last}
+        else:
+            use.pop("move", None)
+    use["relay"] = base_url
+
+
+def ingest_messages(messages, last, bot, use, now, moved=False):
     for message in sorted((m for m in messages if m.get("event") == "message"), key=lambda m: m["time"]):
         if message["id"] in last["ids"] or message["topic"] not in bot["people"]:
             continue
@@ -440,7 +489,7 @@ def collect(bot, use):
                 known = str(numbers[4])[:8] if len(numbers) > 4 and numbers[4] is not None else None
                 rows.append((ago, model, *parsed, known))
             person = record(use, message["topic"])
-            note_computer(person, report, message["time"])
+            note_computer(person, report, message["time"], moved=moved)
             person["counter"] = True
             for ago, model, count, new, cached, output, known in rows:
                 if not (count or new or cached or output):
@@ -460,7 +509,55 @@ def collect(bot, use):
                     add_tokens(person, quota, model, counts)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             pass  # Not from a counter.
-    use["last"] = last
+    return last
+
+
+def collect(bot, use):
+    """Adds the use that the counters have reported since the last run.
+
+    Each person's code is also the name of their own topic on the relay.
+    """
+    now = time.time()
+    base_url, token = active_relay(bot)
+    sync_relay_move(bot, use, base_url, now)
+    if not bot["people"]:
+        return
+    last = use.get("last", {"time": bot["since"], "ids": []})
+    try:
+        messages = relay_poll(base_url, list(bot["people"]), last["time"], token=token)
+        if now - use.get("heard", now) > DAY / 2:
+            use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
+        use["heard"] = now
+        use["last"] = ingest_messages(
+            messages, last, bot, use, now,
+            moved=bool(token or base_url != DEFAULT_RELAY or use.get("move")),
+        )
+    except OFFLINE:
+        pass  # The next run gets them.
+
+    move = use.get("move")
+    if not move:
+        return
+    move["codes"] = [c for c in move.get("codes", []) if c in bot["people"]]
+    move["final_read"] = [c for c in move.get("final_read", []) if c in bot["people"] and c not in move["codes"]]
+    poll_codes = [*move["codes"], *move["final_read"]]
+    old_ok = True
+    if poll_codes:
+        old_last = move.get("last", {"time": bot["since"], "ids": []})
+        try:
+            old_msgs = relay_poll(move["from"], poll_codes, old_last["time"])
+            move["last"] = ingest_messages(old_msgs, old_last, bot, use, now, moved=False)
+        except OFFLINE:
+            old_ok = False
+    if old_ok:
+        move["final_read"] = []
+    for code in list(move["codes"]):
+        active = [c for c in computers_of(use, code) if c["last"] >= now - 14 * DAY]
+        if all(c.get("moved") for c in active):
+            move["codes"].remove(code)
+            move["final_read"].append(code)
+    if not move["codes"] and not move["final_read"]:
+        use.pop("move", None)
 
 
 def plain(name):
@@ -488,7 +585,7 @@ def quota_of(model):
     return "Gemini" if GEMINI_MODELS.search(model) else "Claude and GPT"
 
 
-def note_computer(person, report, when):
+def note_computer(person, report, when, moved=False):
     """Remembers what a counter says about itself. Old ones say nothing."""
     raw_name = report.get("computer")
     name = raw_name[:8] if isinstance(raw_name, str) else ""
@@ -507,6 +604,7 @@ def note_computer(person, report, when):
         "system": system, "version": version, "state": state, "last": when,
         "since": before.get("since", when) if before.get("state") == state else when,
         "told": before.get("told", "ok") if state != "ok" else "ok",
+        "moved": True if moved else bool(before.get("moved", False)),
     }
     if name:
         computers.pop("", None)  # The new counter took the place of an old one.
@@ -952,8 +1050,10 @@ def token_lines(use, code, *names):
             for name in names or tokens for model, (count, new, cached, output) in tokens.get(name, {}).items()]
 
 
-def pause_people(use, people, pausing):
+def pause_people(use, people, pausing, bot=None):
     """Tells the counters of people who have used all their Pros to pause Antigravity until the reset."""
+    base_url, token = active_relay(bot)
+    move = use.get("move")
     for code, person in people.items():
         known = record(use, code)
         pause = {"gemini" if name == "Gemini" else "other": {
@@ -963,8 +1063,11 @@ def pause_people(use, people, pausing):
         } for name, quota, _, percent in shares(use, code, person) if percent >= 100 and pausing}
         last, at = known.get("pause", [{}, 0])
         if known["counter"] and (pause != last or pause and time.time() - at > AGAIN):
+            payload = json.dumps(pause)
             try:
-                post(f"{RELAY}/{code}-pause", json.dumps(pause).encode(), "text/plain")
+                relay_post(base_url, f"{code}-pause", payload, token=token)
+                if move and code in move.get("codes", ()) and move["from"] != base_url:
+                    relay_post(move["from"], f"{code}-pause", payload)
                 known["pause"] = [pause, time.time()]
             except OFFLINE:
                 pass  # The next run tries again.
@@ -1046,9 +1149,19 @@ def by_hand(use, bot):
             and not any(computer["version"] for computer in computers_of(use, code))]
 
 
+def counter_program(bot):
+    """The counter source on disk with the family's own relay (if configured) baked in before signing."""
+    program = COUNTER.read_text(encoding="utf-8")
+    base_url, token = active_relay(bot)
+    if not token:
+        return program
+    relay_cfg = json.dumps({"base": base_url, "token": token})
+    return program.replace("const RELAY = null;", f"const RELAY = {relay_cfg};", 1)
+
+
 def ask_release(use, bot):
     """Asks the owner once for each new version of the counter on this computer. Nothing goes out before the answer."""
-    new = digest(COUNTER.read_text(encoding="utf-8"))
+    new = digest(counter_program(bot))
     if new in (use.get("asked"), digest(load(RELEASE)["program"])):
         return
     names = [bot["people"][code]["name"] for code in by_hand(use, bot)]
@@ -1066,14 +1179,16 @@ def ask_release(use, bot):
 
 def release(bot, asked):
     """After the owner's yes: signs exactly the version that they were asked about, so that the counters take it."""
-    program, before = COUNTER.read_text(encoding="utf-8"), load(RELEASE)
+    program, before = counter_program(bot), load(RELEASE)
     if digest(program)[:16] != asked or program == before["program"]:
         return "That version is out already, or there is a newer one."
-    version = int(time.time())
+    use = load(USE)
+    known_max = max((c["version"] for code in use.get("people", {}) for c in computers_of(use, code)), default=0)
+    version = max(int(time.time()), before.get("version", 0) + 1, known_max + 1)
     signature = openssl("dgst", "-sha256", "-sign", KEY, text=f"{version}\n{program}")
     save(RELEASE, {"version": version, "program": program, "signature": base64.b64encode(signature).decode()})
     sent = []
-    for code in by_hand(load(USE), bot):
+    for code in by_hand(use, bot):
         person = bot["people"][code]
         try:
             send_counter(bot, person["chat"], code)
@@ -1087,15 +1202,24 @@ def release(bot, asked):
 def offer_release(use, bot):
     """Puts the released counter on the relay, until every counter that can update itself has it."""
     new = load(RELEASE)
+    if not new.get("version") or "signature" not in new:
+        return
+    base_url, token = active_relay(bot)
+    move = use.get("move")
     version, at = use.get("offered", [0, 0])
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
-    if behind and (version != new["version"] or time.time() - at > AGAIN):
+    moving = bool(move and move.get("codes"))
+    if (behind or moving) and (version != new["version"] or time.time() - at > AGAIN):
         packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
         pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
+        targets = [(base_url, token)]
+        if moving and move["from"] != base_url:
+            targets.append((move["from"], ""))
         try:
-            for part, data in enumerate(pieces):
-                piece = {"version": new["version"], "part": part, "of": len(pieces), "data": data}
-                post(f"{RELAY}/{bot['updates']}", json.dumps(piece).encode(), "text/plain")
+            for target_url, target_tok in targets:
+                for part, data in enumerate(pieces):
+                    piece = {"version": new["version"], "part": part, "of": len(pieces), "data": data}
+                    relay_post(target_url, bot["updates"], json.dumps(piece), token=target_tok)
             use["offered"] = [new["version"], time.time()]
         except OFFLINE:
             pass  # The next run tries again.
@@ -1265,8 +1389,9 @@ def telegram(token, method, wait=30, **body):
     return post(f"{TELEGRAM}/bot{token}/{method}", json.dumps(body).encode(), "application/json", wait)["result"]
 
 
-def post(url, data, kind, wait=30):
-    request = urllib.request.Request(url, data=data, headers={"Content-Type": kind})
+def post(url, data, kind, wait=30, headers=None):
+    all_headers = {"Content-Type": kind, **(headers or {})}
+    request = urllib.request.Request(url, data=data, headers=all_headers)
     with urllib.request.urlopen(request, timeout=wait) as response:
         return json.load(response)
 
@@ -1629,7 +1754,7 @@ def manual_reset(bot, target=""):
             reset_names.append(name)
         if not reset_names:
             return "No quota readings yet. Try again in a few minutes."
-        pause_people(use, bot["people"], bot.get("pausing", True))
+        pause_people(use, bot["people"], bot.get("pausing", True), bot=bot)
         save(USE, use)
         write_usage_file(bot, use)
         summary = "\n\n".join(who_used_what(use, bot["people"]))
@@ -1708,6 +1833,31 @@ def audit_text(use, people):
     return "\n\n".join(sections)
 
 
+def move_line(use, people):
+    """Shows relay migration progress while active computers are moving to the new relay."""
+    move = use.get("move")
+    if not move:
+        return ""
+    now = time.time()
+    total, moved_count, waiting = 0, 0, []
+    for code, person in people.items():
+        active = [c for c in computers_of(use, code) if c["last"] >= now - 14 * DAY]
+        for comp in active:
+            total += 1
+            if comp.get("moved"):
+                moved_count += 1
+            else:
+                waiting.append(f"{person['name']}'s {comp['system']}")
+        if not active and code in move.get("codes", ()):
+            total += 1
+            waiting.append(person["name"])
+    if waiting:
+        return f"Moving to the new relay: {moved_count} of {total} computers moved ({', '.join(waiting)} not yet)."
+    if total:
+        return f"Moving to the new relay: {moved_count} of {total} computers moved."
+    return ""
+
+
 def overview(bot, links=True, use=None):
     """Everything that the owner can see."""
     use, people = load(USE) if use is None else use, bot["people"]
@@ -1716,6 +1866,7 @@ def overview(bot, links=True, use=None):
               for person in people.values() if person["invite"]]
     parts.append("\n".join(line for code, person in people.items() if computers_of(use, code)
                            for line in counter_lines(use, code, person["name"])))
+    parts.append(move_line(use, people))
     parts += ["\n".join([f"{person['name']}'s tokens since the reset:", *lines]) for code, person in people.items()
               if (lines := token_lines(use, code))]
     for group, title in bot["groups"].items():
@@ -1737,9 +1888,13 @@ def own_counter(bot, code):
     released = load(RELEASE)
     is_owner = bot["people"][code]["chat"] == bot["owner"]
     version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
-    config = json.dumps({"url": f"{RELAY}/{code}", "updates": f"{RELAY}/{bot['updates']}", "version": version,
+    program = counter_program(bot) if is_owner else released["program"]
+    base_url, token = active_relay(bot)
+    if token and f'const RELAY = {json.dumps({"base": base_url, "token": token})};' not in program:
+        move = load(USE).get("move")
+        base_url = move["from"] if isinstance(move, dict) and move.get("from") else DEFAULT_RELAY
+    config = json.dumps({"url": f"{base_url}/{code}", "updates": f"{base_url}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
-    program = COUNTER.read_text(encoding="utf-8") if is_owner else released["program"]
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
 
 
@@ -2026,6 +2181,23 @@ def run_agent(command, folder, text):
 # -------------------------------------------------------------------- Setup
 
 
+def claim_relay(url, old_token=""):
+    base = clean_relay_url(url)
+    if not base or base == DEFAULT_RELAY:
+        return None
+    new_token = secrets.token_urlsafe(32)
+    try:
+        post(f"{base}/_claim", json.dumps({"token": new_token}).encode("utf-8"),
+             "application/json", wait=30, headers=relay_headers(old_token))
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403, 409):
+            raise RuntimeError("This relay is already claimed.") from None
+        raise RuntimeError(f"Could not claim relay ({error.code}).") from None
+    except OFFLINE as error:
+        raise RuntimeError(f"Could not connect to relay: {error}") from None
+    return {"url": base, "token": new_token}
+
+
 def setup(plan=""):
     bot = load(BOT)
     token = bot.get("token")
@@ -2042,23 +2214,33 @@ def setup(plan=""):
         raise RuntimeError("TELEGRAM_ALLOWED_USERS in ~/.hermes/.env must start with your own Telegram id.")
     if not (HERMES / "profiles" / PROFILE).is_dir():
         raise RuntimeError(f"Make the Hermes profile first: hermes profile create {PROFILE}")
+    relay_cfg = bot.get("relay")
+    if "FAMILY_LIMIT_RELAY" not in os.environ and not relay_cfg:
+        chosen = ask_relay()
+        if chosen:
+            relay_cfg = claim_relay(chosen)
     if bot.get("id") != me["id"]:
         bot = {"id": me["id"], "since": int(time.time()), "people": {}}
     bot.update(username=me["username"], token=token, owner=int(owner), groups=bot.get("groups", {}),
                reads=bot.get("reads", []), past=bot.get("past", {}), problem="",
                updates=bot.get("updates") or secrets.token_urlsafe(24),
                plan=str(Path(plan or bot.get("plan") or Path.home() / "family-plan.md").resolve()))
+    if relay_cfg:
+        bot["relay"] = relay_cfg
     Path(bot["plan"]).parent.mkdir(parents=True, exist_ok=True)
     start_plan(bot)
     show_commands(bot)
     here = Path(__file__).resolve()
     FOLDER.mkdir(exist_ok=True)
     newest = here.parent / "counter" / COUNTER.name
-    if not RELEASE.exists():  # Everyone keeps the counter from before until the owner says yes to a new one.
-        save(RELEASE, {"version": 0, "program": (COUNTER if COUNTER.exists() else newest).read_text(encoding="utf-8")})
+    had_release = RELEASE.exists()
     if here != SCRIPT.resolve():
         shutil.copyfile(here, SCRIPT)
         shutil.copyfile(newest, COUNTER)
+    elif not COUNTER.exists() and newest.exists():
+        shutil.copyfile(newest, COUNTER)
+    if not had_release:  # Everyone keeps the counter from before until the owner says yes to a new one.
+        save(RELEASE, {"version": 0, "program": counter_program(bot)})
     if not KEY.exists():
         KEY.touch(mode=0o600)
         KEY.write_bytes(openssl("genrsa", "3072"))
@@ -2102,10 +2284,30 @@ def ask_token():
     return result.stdout.strip()
 
 
+def ask_relay():
+    if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
+        try:
+            return input("Own relay URL (leave blank for ntfy.sh): ").strip()
+        except EOFError:
+            return ""
+    result = subprocess.run(["osascript", "-e", RELAY_BOX], capture_output=True, text=True)
+    if result.returncode:
+        return ""
+    return result.stdout.strip()
+
+
 TOKEN_BOX = '''
 tell me to activate
 text returned of (display dialog "Paste the family bot token from BotFather, then press Save." \
     default answer "" with hidden answer with title "Antigravity family bot" buttons {"Cancel", "Save"} default button "Save")
+'''
+
+RELAY_BOX = '''
+tell me to activate
+set d to display dialog "Paste your own relay URL (or leave blank to use ntfy.sh)." \
+    default answer "" with title "Antigravity family bot" buttons {"Use ntfy.sh", "Save"} default button "Save"
+if button returned of d is "Save" then return text returned of d
+return ""
 '''
 
 
