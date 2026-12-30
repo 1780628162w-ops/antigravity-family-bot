@@ -7,8 +7,8 @@ each person a number of Pros. Every 3 minutes, the bot reads how much of the
 real weekly quota is left. A small counter on everyone's computers reports how
 many tokens they use, and each drop of the quota is split by those. The bot
 tells each person when their Pros are half used and used up, and the counter
-then pauses them. The family's group hears about the whole plan, and the owner
-gets the week's total an hour before each reset.
+then pauses them. The family's group hears when a weekly quota runs out or
+resets, and the owner gets the week's total an hour before each reset.
 
 Each counter also checks local logs every 5 minutes and updates once an hour,
 and the owner hears when one is broken. A new version of the counter goes to
@@ -282,36 +282,41 @@ def read_quota():
 
 
 def plan_news(readings, told):
-    """News about the whole plan: every 10%, and when a quota runs out or is back.
+    """News about the whole plan: only when a quota runs out or resets/refills.
 
     Updates told, which remembers what was sent before.
     """
     lines = []
     now = time.time()
     for name, left, reset, _ in readings:
+        empty = left <= 0
         fresh = plan_told(left, reset)
         old = told.get(name)
-        old_reset = old.get("reset") if old else None
+        if not isinstance(old, dict) or not finite(old.get("left")):
+            old = None
+        old_left = old["left"] if old else left
+        old_reset = old.get("reset") if old and isinstance(old.get("reset"), str) else None
+        was_empty = bool(old and old.get("empty", old_left <= 0))
         reset_shifted = bool(old_reset and now < seconds(reset) and (
             seconds(old_reset) <= now or seconds(reset) > seconds(old_reset) + DAY))
         back = bool(old and (
-            left > old["left"] + 0.1
-            or (left >= 0.995 and old["left"] < 0.98)
-            or (reset_shifted and (left > old["left"] + 0.005 or left >= 0.995))
+            left > old_left + 0.1
+            or (left >= 0.995 and old_left < 0.98)
+            or (reset_shifted and (left > old_left + 0.005 or left >= 0.995))
         ))
-        if not old or fresh["used"] > old["used"] or (back and fresh["used"] < old["used"]):
+        if (empty and not was_empty) or (back and old_left < 0.995):
             lines.append(quota_line(name, left, reset))
         told[name] = fresh if not old or back else {
-            "used": max(fresh["used"], old["used"]),
-            "left": min(left, old["left"]),
+            "empty": was_empty or empty,
+            "left": min(left, old_left),
             "reset": old_reset if reset_shifted else reset,
         }
     return lines
 
 
 def plan_told(left, reset):
-    """What plan_news remembers about a quota: the part used in whole 10% steps."""
-    return {"used": int((1 - left) * 10 + 1e-6) * 10, "left": left, "reset": reset}
+    """What plan_news remembers about a quota: whether 0% was announced, lowest fraction left, and reset time."""
+    return {"empty": left <= 0, "left": left, "reset": reset}
 
 
 def quota_line(name, left, reset):
@@ -867,6 +872,8 @@ def split(readings, use):
                     keep_old_reset = True
                 elif quota.pop("pending_reset")[2]:
                     quota = reset_quota(use, name, left, left, reset, int(at), "scheduled_reset", back=was_empty, at=at)
+                    if name in use.get("plan", {}):
+                        use["plan"][name] = plan_told(left, reset)
                 else:
                     quota.pop("reported", None)
                     if name in use.get("plan", {}):

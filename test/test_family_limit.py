@@ -275,9 +275,11 @@ class FamilyLimitTest(unittest.TestCase):
             key_file.write_bytes(self._shared_key)
         self.assertIn("The family bot is running", self.setup_bot("7:new").stdout)
         service = self.serve_bot()
-        self.assertRegex(self.answers(1)[0][1], "^Our Antigravity family plan\nGemini: ", "the first check")
-        while not self.saved().get("quotas"):
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
             time.sleep(0.02)
+        self.assertTrue(self.saved().get("quotas"), "the first check")
+        self.assertEqual(self.web.sent, [], "no startup broadcast")
         return service
 
     def add(self, name, number, chat):
@@ -389,22 +391,43 @@ class FamilyLimitTest(unittest.TestCase):
     def test_messages_about_the_whole_plan(self):
         self.setup_bot("7:new")
 
-        def news(*quota):
-            self.check(*quota)
+        def news(*quota, reset=RESET):
+            if quota:
+                self.quota(*quota, reset=reset)
+            self.check()
             sent, self.web.sent = self.web.sent, []
             self.assertTrue(all(chat == OWNER for chat, _ in sent))
             return [re.sub(r"(resets|until) .*", r"\1", line) for _, text in sent for line in text.splitlines()[1:]]
 
-        self.assertEqual(news(0.23, 0), ["Gemini: 77% used, 23% left (4.6 of 20 Pros), resets", "Claude and GPT: 100% used, nothing left until"])
-        self.assertEqual(news(0.21, 0), [])
-        self.assertEqual(news(0.2, 0), ["Gemini: 80% used, 20% left (4 of 20 Pros), resets"])
+        # Silent on startup and across every 10% step drop (even down to 0.4% left); only 0% exhaustion alerts.
+        self.assertEqual(news(0.95, 1.0), [], "no startup broadcast")
+        self.assertEqual(news(0.85, 0.90), [], "no 10% step alert")
+        self.assertEqual(news(0.50, 0.50), [], "no 50% whole-plan alert")
+        self.assertEqual(news(0.23, 0), ["Claude and GPT: 100% used, nothing left until"])
+        self.assertEqual(news(0.20, 0), [], "no 80% alert and 0% does not repeat")
         self.assertEqual(news(0.21, 0), [], "small wobbles are ignored")
-        self.assertEqual(news(0.2, 0), [])
-        self.assertEqual(news(0.004, 0), ["Gemini: 100% used, 0% left (0.1 of 20 Pros), resets"])
+        self.assertEqual(news(0.004, 0), [], "near-zero (0.1 Pro left) is not empty yet")
         self.assertEqual(news(None, 0), ["Gemini: 100% used, nothing left until"], "Google can leave out a zero")
+        self.assertEqual(news(0.01, 0), [], "tiny wobble near zero does not claim recovery")
+        self.assertEqual(news(0, 0), [], "returning to zero after tiny wobble does not double-alert")
         self.assertEqual(news(0, 1), ["Claude and GPT: 0% used, 100% left (20 of 20 Pros), resets"], "says when a quota is back")
         self.assertEqual(news(0.98, 1), ["Gemini: 2% used, 98% left (19.6 of 20 Pros), resets"])
         self.assertEqual(news(None, 1), [])
+
+        # Partial usage (< 10% used, never hit 0%) still notifies once on weekly reset; unused 100%->100% rollover stays quiet.
+        self.assertEqual(news(0.96, 1.0), [])
+        next_reset = "2030-01-09T06:09:09Z"
+        self.state(lambda s: s["plan"].update({"Gemini": {"empty": False, "left": 0.96, "reset": "2020-01-01T00:00:00Z"},
+                                               "Claude and GPT": {"empty": False, "left": 1.0, "reset": "2020-01-01T00:00:00Z"}}))
+        self.assertEqual(news(1.0, 1.0, reset=next_reset), ["Gemini: 0% used, 100% left (20 of 20 Pros), resets"])
+        self.assertEqual(self.saved()["plan"]["Claude and GPT"]["reset"], RESET, "unused rollover still advances reset baseline")
+        self.assertEqual(news(0.95, 0.95, reset=next_reset), [])
+        self.assertEqual(news(0.96, 0.96, reset=next_reset), [], "1% wobble after unused rollover must not false-fire")
+
+        # Legacy use.json format ({"used": ..., "left": ..., "reset": ...}) migrates cleanly without spurious alerts.
+        self.state(lambda s: s.update(recent={}, plan={"Gemini": {"used": 20, "left": 0.76, "reset": next_reset},
+                                                       "Claude and GPT": {"used": 100, "left": 0.0, "reset": RESET}}))
+        self.assertEqual(news(0.68, 0.0, reset=next_reset), [], "crossing 30% or staying at 0% after upgrade stays silent")
 
         # Says once when the quota can't be read.
         (self.home / "usage.json").write_text("Please sign in")
@@ -413,7 +436,7 @@ class FamilyLimitTest(unittest.TestCase):
             sent, self.web.sent = self.web.sent, []
             self.assertEqual(bool(sent), number == 20, number)
             self.assertTrue(not sent or "signed in" in sent[0][1])
-        self.assertEqual(news(0.98, 1), [])
+        self.assertEqual(news(0.68, 0.0, reset=next_reset), [])
 
     def test_shares(self):
         service = self.start_bot()
@@ -460,8 +483,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(1000)
         self.use(1, 1)
         self.settle(0.88, 0.92)
-        plan, news, own = self.answers(3)
-        self.assertEqual(plan, (OWNER, "Our Antigravity family plan\nGemini: 12% used, 88% left (17.6 of 20 Pros), resets DATE"))
+        news, own = self.answers(2)
         self.assertEqual(news, (OWNER, "Sam has used 110% of their 2 Pros for Gemini."))
         self.assertIn("Gemini: all 2 Pros used (110%), nothing left for you until DATE", own[1])
         self.assertEqual(list(self.pause(1)), ["gemini"])
@@ -914,11 +936,12 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(used(0.01, (2, [0, light, 1, 1000000, 0, 0])), [0, 4])
 
     def test_problem_with_the_shares(self):
+        self.quota(0, 1)
         self.setup_bot("7:new")
         self.folder.joinpath("use.json").write_text('{"quotas": 5}')
         self.serve_bot({**self.env(), "FAMILY_LIMIT_CHECK_SECONDS": "0.1"})
         plan, problem = self.answers(2)
-        self.assertIn("Gemini: 0% used", plan[1])
+        self.assertIn("Gemini: 100% used, nothing left", plan[1])
         self.assertIn("has a problem with the shares (AttributeError)", problem[1])
         time.sleep(0.5)
         self.answers(0)
@@ -1042,10 +1065,14 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("Group family: I reply only to /usage and @Family_bot. Make me an admin to quietly keep recent messages",
                       self.answers(1)[0][1])
 
-        # The group hears about the whole plan, but not about each person.
+        # The group stays quiet on 10% drops and individual shares, and hears about the whole plan only at 0% and on refill/reset.
         self.use(1, 1)
         self.settle(0.89, 1)
-        self.assertEqual([chat for chat, _ in self.answers(4)], [OWNER, GROUP, OWNER, 1])
+        self.assertEqual([chat for chat, _ in self.answers(2)], [OWNER, 1])
+        self.check(0, 1)
+        self.assertEqual([chat for chat, _ in self.answers(3)], [OWNER, GROUP, 1])
+        self.check(1, 1)
+        self.assertEqual([chat for chat, _ in self.answers(3)], [OWNER, GROUP, 1])
 
         # When the agent fails, the numbers still work. After the bot leaves, the group is forgotten.
         (self.home / "reply.txt").write_text("")
@@ -1333,7 +1360,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         # At 100%, new work with Gemini pauses. Running work, its helpers and other models go on.
         self.settle(0.89, 1)
-        self.answers(3)
+        self.answers(2)
         write(-0.1, "claude-opus-5", 300, 0, 4)
         hook("Stop")  # The counter hears about the pause when it sends.
         wait_for(5)
@@ -1742,7 +1769,7 @@ class FamilyLimitTest(unittest.TestCase):
         # Gemini reaches 100% -> first-party models pause (auto, Orchestrator (Neon), Helium), while third-party
         # models (Claude and Orchestrator with Claude) do NOT pause.
         self.settle(0.85, 1)
-        self.answers(3)
+        self.answers(2)
         self.node(self.installed, "check")  # Counter fetches the updated pause state from the relay.
         self.assertEqual(self.hook("PreInvocation", compact, model="auto", conversationId="p1",
                                    rootConversationId="p1")["terminationBehavior"], "terminate")
@@ -3391,7 +3418,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.run_python("family_limit.py", "setup",
                                          typed=f"7:new\n{self.own_relay_url}\n", env=own_env).returncode, 0)
         self.serve_bot(own_env)
-        self.answers(1)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
+        self.assertEqual(self.web.sent, [])
         self.add("Sam", 2, 1)
         sam_code = self.code(1)
 
@@ -3814,7 +3844,8 @@ print("LOCK_OK")
                 (fake_home / sub).mkdir(parents=True)
             (fake_home / "Desktop/important.txt").write_text("do-not-run", encoding="utf-8")
             env = {**self.host_env(fake_home), "PATH": self.sys_path()}
-            res = subprocess.run(["sh", "-c", fl.MAC_LINE], env=env, capture_output=True, text=True, timeout=10)
+            isolated_mac_line = fl.MAC_LINE.replace(" /Applications ", f" {fake_home}/no_sys_apps ")
+            res = subprocess.run(["sh", "-c", isolated_mac_line], env=env, capture_output=True, text=True, timeout=10)
             self.assertIn("Save family-counter.js in Downloads first.", res.stdout)
             dl_file = fake_home / "Downloads/family-counter.js"
             dl_file.write_text("console.log('ok');\n", encoding="utf-8")
@@ -3822,7 +3853,7 @@ print("LOCK_OK")
             for name, out in (("AAAHelper", "WRONG_BIN"), ("Antigravity", "RIGHT_BIN:$ELECTRON_RUN_AS_NODE:$1")):
                 (macos_dir / name).write_text(f"#!/bin/sh\necho {out}\n", encoding="utf-8", newline="\n")
                 (macos_dir / name).chmod(0o755)
-            res2 = subprocess.run(["sh", "-c", fl.MAC_LINE], env=env, capture_output=True, text=True, timeout=10)
+            res2 = subprocess.run(["sh", "-c", isolated_mac_line], env=env, capture_output=True, text=True, timeout=10)
             self.assertIn("RIGHT_BIN:1:", res2.stdout, res2.stderr)
             self.assertIn("Downloads/family-counter.js", res2.stdout.replace("\\", "/"), res2.stderr)
             self.assertNotIn("WRONG_BIN", res2.stdout)

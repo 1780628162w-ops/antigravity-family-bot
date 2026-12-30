@@ -50,6 +50,9 @@ plan.
    - The bot writes to each person, and to OWNER, when that person has used 50% and 100% of their
      Pros. At 100%, the counter pauses Antigravity for that person until the reset. Only OWNER can end
      that early, by giving them more Pros, or with `/pause off` in private, which stops it for everyone.
+   - For the whole plan, the bot messages the family's group and OWNER only when a weekly quota runs out
+     (0% left) or resets/refills—never on startup or at every 10% drop. Anyone can send `/usage` anytime
+     to check what is left in between.
    - The total for the plan is exact, and 1 Pro is always 5% (1/20) of the weekly plan. Each person's
      part is an estimate based on their tokens. Each drop settles after 15 minutes and locks permanently
      after 1 hour so later reports never overwrite locked shares or Unknowns.
