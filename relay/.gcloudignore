@@ -1,0 +1,14 @@
+.git/
+.env*
+.venv/
+venv/
+__pycache__/
+*.pyc
+.cache/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+deploy.sh
+smoke.py
+firestore.rules

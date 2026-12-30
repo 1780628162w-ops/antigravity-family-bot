@@ -13,6 +13,7 @@
 // it off again, run it with the word "remove".
 
 const CONFIG = {}; // The family bot fills this in for each person.
+const RELAY = null; // Filled in before signing when the family runs its own relay.
 
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const zlib = require('zlib'), { pathToFileURL } = require('url');
@@ -28,7 +29,7 @@ const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist'
 const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
 const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 90000);
 const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 15000));
-const SLOW_MS = 600000; // The relay takes 250 messages a day from one home, so a very busy day slows down.
+const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; our own relay allows 2000/day per computer.
 const CHECK_MS = 300000; // Background check runs every 5 minutes. If that fails, the next request triggers it after this time.
 const RETRY_MS = 86400000; // A new version that didn't work is tried again the next day, because the connection can be the reason.
 const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted by hooks.
@@ -594,8 +595,16 @@ function paused(model) {
 
 // ------------------------------------------------------------ In the background
 
-async function ask(url, options, ms) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+const relayBase = RELAY && typeof RELAY.base === 'string' ? RELAY.base.replace(/\/+$/, '') : '';
+const relayToken = RELAY && typeof RELAY.token === 'string' ? RELAY.token : '';
+const relayUrl = (url) => (relayBase && url
+  ? String(url).replace(/^https?:\/\/.*\/([^/?]+(?:\/json(?:\?.*)?)?)$/, (_, tail) => relayBase + '/' + tail)
+  : url);
+
+async function ask(url, options = {}, ms) {
+  const headers = { ...(options.headers || {}) };
+  if (relayToken) headers.Authorization = 'Bearer ' + relayToken;
+  const response = await fetch(relayUrl(url), { ...options, headers, signal: AbortSignal.timeout(ms) });
   if (!response.ok) throw new Error('error ' + response.status);
   return response.text();
 }
@@ -609,11 +618,11 @@ const send = (rows, info = about()) => ask(CONFIG.url, {
 }, 30000);
 
 // The messages that wait on the relay, oldest first.
-const receive = async (url, ms) => (await ask(url + '/json?poll=1&since=12h', {}, ms)).split('\n').map(parse)
+const receive = async (url, ms, since = '12h') => (await ask(url + '/json?poll=1&since=' + since, {}, ms)).split('\n').map(parse)
   .filter((line) => line && line.event === 'message').map((line) => line.message);
 
 async function getPause(ms) {
-  const last = (await receive(CONFIG.url + '-pause', ms)).pop();
+  const last = (await receive(CONFIG.url + '-pause', ms, 'latest')).pop();
   if (!last || parse(last)) fs.writeFileSync(file('pause.json'), last || '{}'); // The bot repeats a pause as long as it lasts.
 }
 
@@ -926,8 +935,10 @@ async function sendWaiting(fast = false) {
       const [day, sent] = read(file('sent')).split(' ');
       const already = day === today ? Number(sent) || 0 : 0;
       await getPause(30000).catch(() => {});
-      const delay = already < 180 ? BATCH_MS : SLOW_MS;
-      const fastDelay = already < 220 ? FLUSH_MS : SLOW_MS;
+      const dailyCap = relayBase ? 2000 : 180;
+      const fastCap = relayBase ? 2000 : 220;
+      const delay = already < dailyCap ? BATCH_MS : SLOW_MS;
+      const fastDelay = already < fastCap ? FLUSH_MS : SLOW_MS;
       await waitDelay(delay, fastDelay);
       try { fs.rmSync(file('flush'), { force: true }); } catch {}
       fs.utimesSync(lock, new Date(), new Date());
