@@ -1,12 +1,18 @@
 import datetime
+import io
 import json
+import os
 import secrets
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -25,30 +31,40 @@ def serve(test, server):
 
 
 class FakeSnap:
-    def __init__(self, data: dict | None):
+    def __init__(self, data: dict | None, reference=None):
         self._data = dict(data) if data is not None else None
         self.exists = data is not None
+        self.reference = reference
 
     def to_dict(self):
         return dict(self._data) if self._data is not None else None
 
 
 class FakeQuery:
-    def __init__(self, docs: list[dict]):
-        self._docs = docs
+    def __init__(self, entries: list[tuple[str, dict, "FakeDocRef"]]):
+        self._entries = entries
 
     def where(self, *, filter):
-        assert filter.op_string == ">=" and -2**63 <= filter.value < 2**63
-        return FakeQuery([d for d in self._docs if d.get(filter.field_path, 0) >= filter.value])
+        assert filter.field_path == "__name__", f"Firestore Enterprise queries must use primary key __name__, got {filter.field_path}"
+        assert isinstance(filter.value, FakeDocRef), f"__name__ filter value must be a DocumentReference, got {type(filter.value)}"
+        target = filter.value._path
+        if filter.op_string == ">=":
+            kept = [e for e in self._entries if e[0] >= target]
+        elif filter.op_string == "<":
+            kept = [e for e in self._entries if e[0] < target]
+        else:
+            raise AssertionError(f"Unsupported op {filter.op_string}")
+        return FakeQuery(kept)
 
     def order_by(self, field: str, direction: str = "ASCENDING"):
-        return FakeQuery(sorted(self._docs, key=lambda d: d.get(field, 0), reverse=direction == "DESCENDING"))
+        assert field == "__name__", f"Firestore Enterprise order_by must use __name__, got {field}"
+        return FakeQuery(sorted(self._entries, key=lambda e: e[0], reverse=direction == "DESCENDING"))
 
     def limit(self, count: int):
-        return FakeQuery(self._docs[:count])
+        return FakeQuery(self._entries[:count])
 
     def stream(self):
-        return [FakeSnap(d) for d in self._docs]
+        return [FakeSnap(data, reference=ref) for _, data, ref in self._entries]
 
 
 class FakeDocRef:
@@ -56,10 +72,13 @@ class FakeDocRef:
         self._store, self._path = store, path
 
     def get(self, transaction=None):
-        return FakeSnap(self._store.get(self._path))
+        return FakeSnap(self._store.get(self._path), reference=self)
 
     def set(self, data: dict):
         self._store[self._path] = dict(data)
+
+    def delete(self):
+        self._store.pop(self._path, None)
 
     def collection(self, name: str):
         return FakeColRef(self._store, f"{self._path}/{name}")
@@ -74,8 +93,21 @@ class FakeColRef:
 
     def where(self, **kwargs):
         head = self._prefix + "/"
-        docs = [v for k, v in self._store.items() if k.startswith(head) and "/" not in k[len(head):]]
-        return FakeQuery(docs).where(**kwargs)
+        entries = [(k, v, FakeDocRef(self._store, k)) for k, v in self._store.items()
+                   if k.startswith(head) and "/" not in k[len(head):]]
+        return FakeQuery(entries).where(**kwargs)
+
+
+class FakeWriteBatch:
+    def __init__(self):
+        self._ops = []
+
+    def delete(self, ref: FakeDocRef):
+        self._ops.append(ref)
+
+    def commit(self):
+        for ref in self._ops:
+            ref.delete()
 
 
 class FakeTransaction:
@@ -95,12 +127,17 @@ class FakeFirestoreClient:
     def __init__(self, database=None):
         self.docs: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self.tx_count = 0
 
     def collection(self, name: str):
         return FakeColRef(self.docs, name)
 
     def transaction(self):
+        self.tx_count += 1
         return FakeTransaction(self._lock)
+
+    def batch(self):
+        return FakeWriteBatch()
 
 
 class FakeFirestoreModule:
@@ -180,7 +217,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.req("/topic1", "POST", b"still-valid", token=tok1)[0], 200)
         self.assertEqual(self.req("/topic1/json?poll=1&since=all", token=tok2)[0], 401)
 
-    def test_claim_secret_required(self):
+    def test_claim_secret_required_and_fail_closed_on_cloud_run(self):
         base = serve(self, relay_main.create_server(store=relay_main.MemoryStore(), claim_secret="deploy-secret-99"))
         tok = secrets.token_urlsafe(24)
         # Missing or wrong claim secret returns 401 and leaves the relay unclaimed (403 on data endpoints).
@@ -193,6 +230,11 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 200)
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 409)
         self.assertEqual(self.req("/t1", "POST", b"ok", token=tok, base=base)[0], 200)
+
+        # Cloud Run (require_claim_secret=True) fails closed when CLAIM_SECRET is empty.
+        closed = serve(self, relay_main.create_server(store=relay_main.MemoryStore(), claim_secret="", require_claim_secret=True))
+        self.assertEqual(self.claim(tok, base=closed), 503)
+        self.assertEqual(self.req("/t1/json?poll=1&since=all", token=tok, base=closed)[0], 403)
 
     def test_publish_and_poll_multi_topic_ndjson_and_since_modes(self):
         tok = secrets.token_urlsafe(24)
@@ -256,16 +298,16 @@ class RelayTest(unittest.TestCase):
         tok = secrets.token_urlsafe(24)
         self.claim(tok)
 
-        # Reserved / malformed topics and removed /_cleanup endpoint.
-        for bad_path in ("/_health", "/bad..dot", "/" + "a" * 65, "/bad$char"):
-            self.assertEqual(self.req(bad_path, "POST", b"x", token=tok)[0], 400)
+        # Reserved / Firestore-reserved (__.*__) / malformed topics.
+        for bad_path in ("/_health", "/__name__", "/__reserved__", "/bad..dot", "/" + "a" * 65, "/bad$char"):
+            self.assertEqual(self.req(bad_path, "POST", b"x", token=tok)[0], 400, bad_path)
         self.assertEqual(self.req("/nested/path", "POST", b"x", token=tok)[0], 404)
 
         many = ",".join(f"t{i}" for i in range(31))
         self.assertEqual(self.req(f"/{many}/json?poll=1&since=all", token=tok)[0], 400)
-        for query in ("/_health/json?poll=1&since=all", "/_claim/json?poll=1&since=all", "/t1/json?poll=0&since=all",
-                      "/t1/json?poll=1&since=bogus", "/t1/json?poll=1&since=9999999999", "/t1/json?poll=1&since=99999999999",
-                      "/t1/json?poll=1&since=1234567890123", "/t1/json?poll=1&since=1000000h"):
+        for query in ("/_health/json?poll=1&since=all", "/_claim/json?poll=1&since=all", "/__name__/json?poll=1&since=all",
+                      "/t1/json?poll=0&since=all", "/t1/json?poll=1&since=bogus", "/t1/json?poll=1&since=9999999999",
+                      "/t1/json?poll=1&since=99999999999", "/t1/json?poll=1&since=1234567890123", "/t1/json?poll=1&since=1000000h"):
             self.assertEqual(self.req(query, token=tok)[0], 400, query)
 
         # 4096 bytes accepted; 4097 bytes rejected with 413; base64url topic starting with '_' accepted.
@@ -275,8 +317,49 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.req(f"/{underscore_topic}", "POST", b"ok", token=tok)[0], 200)
         self.assertEqual(self.req(f"/{underscore_topic}/json?poll=1&since=latest", token=tok)[0], 200)
 
-    def test_firestore_store_logic_with_fake_client(self):
-        fs_store = relay_main.FirestoreStore(FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now)
+        # Truncated POST body (client claims Content-Length: 20 but closes after 4 bytes) returns 400 and is not stored.
+        host, port = "127.0.0.1", int(self.base.rsplit(":", 1)[1])
+        with socket.create_connection((host, port), timeout=5) as sock:
+            sock.sendall(f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\n"
+                         f"Content-Length: 20\r\n\r\nhalf".encode())
+            sock.shutdown(socket.SHUT_WR)
+            raw_resp = sock.recv(4096).decode("utf-8", errors="ignore")
+        self.assertIn("400", raw_resp)
+        self.assertEqual(self.messages("/t-trunc/json?poll=1&since=all", tok), [])
+
+    def test_server_side_rate_limit_and_sanitized_storage_errors(self):
+        store = relay_main.MemoryStore(clock=lambda: self.now, max_posts_per_topic_day=2)
+        base = serve(self, relay_main.create_server(store=store))
+        tok = secrets.token_urlsafe(24)
+        self.assertEqual(self.claim(tok, base=base), 200)
+        self.assertEqual(self.req("/t1", "POST", b"one", token=tok, base=base)[0], 200)
+        self.assertEqual(self.req("/t1", "POST", b"two", token=tok, base=base)[0], 200)
+        self.assertEqual(self.req("/t1", "POST", b"three", token=tok, base=base)[0], 429)
+        self.assertEqual(self.req("/t2", "POST", b"other-topic", token=tok, base=base)[0], 200)
+        # Next UTC day resets the counter.
+        self.now += 86400
+        self.assertEqual(self.req("/t1", "POST", b"next-day", token=tok, base=base)[0], 200)
+
+        # Storage failure returns 503 JSON and never leaks secret topic name into stderr.
+        secret_topic = "secret_user_topic_xyz987"
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError(f"Firestore 429 at projects/p/databases/db/documents/topics/{secret_topic}/messages/1")
+
+        store.poll = boom
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            code, body = self.req(f"/{secret_topic}/json?poll=1&since=all", token=tok, base=base)
+        self.assertEqual(code, 503)
+        self.assertEqual(json.loads(body), {"error": "storage_unavailable"})
+        self.assertIn("RuntimeError", err_buf.getvalue())
+        self.assertNotIn(secret_topic, err_buf.getvalue())
+
+    def test_firestore_store_primary_key_queries_and_opportunistic_cleanup(self):
+        fs_store = relay_main.FirestoreStore(
+            FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now,
+            cleanup_interval=0.0, cleanup_batch=2,
+        )
         reads = []
         config = fs_store._config
         fs_store._config = lambda: reads.append(1) or config()
@@ -285,21 +368,100 @@ class RelayTest(unittest.TestCase):
         h2 = relay_main.sha256_hex("token-two-67890")
         self.assertEqual(fs_store.verify_token(h1), "unclaimed")
         self.assertTrue(fs_store.claim(h1))
+        tx_after_claim = fs_store._client.tx_count
         self.assertFalse(fs_store.claim(h2))
+        self.assertEqual(fs_store._client.tx_count, tx_after_claim, "cached claimed hash must avoid extra Firestore transactions")
         self.assertEqual(fs_store.verify_token(h1), "ok")
         reads.clear()
         for _ in range(20):  # Wrong tokens from the internet must not cost a Firestore read each.
             self.assertEqual(fs_store.verify_token(h2), "unauthorized")
         self.assertEqual(reads, [])
 
-        fs_store.publish("sam", "first")
-        m2 = fs_store.publish("sam", "second")
+        # Publish 3 messages at T0, then advance past 12h retention and publish a fresh message.
+        m1 = fs_store.publish("sam", "old-1")
+        m2 = fs_store.publish("sam", "old-2")
+        m3 = fs_store.publish("sam", "old-3")
         stored_doc = fs_store._client.docs[f"smoke_topics/sam/messages/{m2['id']}"]
         self.assertIsInstance(stored_doc["expire_at"], datetime.datetime)
         self.assertEqual(stored_doc["expire_at"].tzinfo, datetime.timezone.utc)
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["old-1", "old-2", "old-3"])
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["old-3"])
 
-        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["first", "second"])
-        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["second"])
+        self.now += 12 * 3600 + 5
+        m4 = fs_store.publish("sam", "fresh-4")
+        # cleanup_batch=2 swept 2 expired docs on publish; next poll sweeps the 3rd.
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["fresh-4"])
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["fresh-4"])
+        remaining_ids = [k.rsplit("/", 1)[1] for k in fs_store._client.docs if k.startswith("smoke_topics/sam/messages/")]
+        self.assertEqual(remaining_ids, [m4["id"]], f"expired docs must be cleaned up: {remaining_ids} ({m1['id']}, {m3['id']})")
+
+    def test_deploy_sh_lossless_redeploy_preserves_claim_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            relay_copy = tmp_path / "relay"
+            relay_copy.mkdir()
+            for name in ("deploy.sh", "firestore.rules", "requirements.txt", "main.py"):
+                (relay_copy / name).write_text((PROJECT / "relay" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            (relay_copy / "deploy.sh").chmod(0o755)
+
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            gcloud_log = tmp_path / "gcloud.log"
+            state_file = tmp_path / "deployed"
+            (fake_bin / "gcloud").write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> {json.dumps(str(gcloud_log))}\n"
+                "case \"$*\" in\n"
+                "  'config get project --quiet') echo 'demo-proj' ;;\n"
+                "  'alpha run --help') exit 0 ;;\n"
+                "  'resource-manager tags bindings list'*'managedBy/GCP-SaaS'*) echo 'google/system:managedBy/GCP-SaaS' ;;\n"
+                "  'resource-manager tags bindings list'*'preferred-region'*) echo 'p/gcp-preferred-region/us-east1' ;;\n"
+                "  'firestore databases describe'*) echo 'NOT_FOUND: database does not exist' >&2; exit 1 ;;\n"
+                "  'run services describe'*)\n"
+                "    if [ -n \"${SIMULATE_RUN_ERR:-}\" ]; then echo 'PERMISSION_DENIED: auth failed' >&2; exit 1; fi\n"
+                f"    if [ -f {json.dumps(str(state_file))} ]; then echo 'https://family-relay.run.app'; else echo 'Cannot find service [family-relay]' >&2; exit 1; fi ;;\n"
+                "  'alpha run deploy'*)\n"
+                f"    touch {json.dumps(str(state_file))} ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "gcloud").chmod(0o755)
+            # Shim python3 only for `-m pip install` while delegating secrets generation to real python3.
+            (fake_bin / "python3").write_text(
+                f"#!/usr/bin/env bash\nif [ \"${{1:-}}\" = '-m' ] && [ \"${{2:-}}\" = 'pip' ]; then mkdir -p vendor; exit 0; fi\nexec {json.dumps(sys.executable)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "python3").chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            env.pop("CLAIM_SECRET", None)
+
+            # 1. Initial deploy generates CLAIM_SECRET, creates Enterprise DB without realtime flag, skips TTL on Starter Tier.
+            first = subprocess.run(["bash", str(relay_copy / "deploy.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("Deployed unclaimed relay at: https://family-relay.run.app", first.stdout)
+            self.assertIn("https://family-relay.run.app#", first.stdout)
+            log1 = gcloud_log.read_text(encoding="utf-8")
+            self.assertNotIn("--enable-realtime-updates", log1)
+            self.assertNotIn("ttls update", log1)
+            self.assertIn("CLAIM_SECRET=", log1)
+
+            # 2. Re-deploy on an existing service preserves CLAIM_SECRET (not overwritten in --update-env-vars).
+            gcloud_log.write_text("", encoding="utf-8")
+            second = subprocess.run(["bash", str(relay_copy / "deploy.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("Updated existing relay at: https://family-relay.run.app", second.stdout)
+            self.assertNotIn("Deployed unclaimed relay", second.stdout)
+            log2 = gcloud_log.read_text(encoding="utf-8")
+            self.assertNotIn("CLAIM_SECRET=", log2)
+
+            # 3. Non-NOT_FOUND error on `run services describe` aborts instead of silently rotating CLAIM_SECRET.
+            gcloud_log.write_text("", encoding="utf-8")
+            third = subprocess.run(["bash", str(relay_copy / "deploy.sh")],
+                                   env={**env, "SIMULATE_RUN_ERR": "1"}, capture_output=True, text=True)
+            self.assertNotEqual(third.returncode, 0)
+            self.assertIn("PERMISSION_DENIED", third.stderr)
+            self.assertNotIn("alpha run deploy", gcloud_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

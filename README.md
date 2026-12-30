@@ -54,7 +54,7 @@ Tell the agent what its job is. Copy `agent/SOUL.md` from this repository to `~/
 ./relay/deploy.sh
 ```
 
-It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a one-time claim secret. Leave it unclaimed until the next step so only your Mac generates and holds the bearer token.
+It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a one-time claim secret. Leave it unclaimed until the next step so only your Mac generates and holds the bearer token. Re-running `./relay/deploy.sh` later updates the relay code in place without rotating `CLAIM_SECRET` or requiring a re-claim.
 
 **5. Switch it on.** Paste the Telegram bot token (and your `URL#secret` from `deploy.sh`, or leave it blank for `ntfy.sh`) into the boxes that open:
 
@@ -62,7 +62,7 @@ It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a o
 python3 family_limit.py setup
 ```
 
-When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
+When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, re-run `./relay/deploy.sh` with a new `CLAIM_SECRET` (or your saved secret), and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
 
 **6. Open the link that it prints and tap Start.** The bot knows you from Hermes' own list of allowed users, `TELEGRAM_ALLOWED_USERS` in `~/.hermes/.env`. The first one there must be you.
 
@@ -88,6 +88,7 @@ These work too, in private or in the group:
 | `/remove Sam` | Takes Sam out for good |
 | `/pause off` | In private, stops pausing people at 100%. They still get a message. `/pause on` starts it again. |
 | `/reset [gemini\|claude]` | In private, clears tracked shares and realigns one or both weekly quotas with the current live reading |
+| `/donemove` | In private, ends an active relay migration early and stops polling the old relay |
 | `/usage` | In private, shows the whole plan and everyone's share |
 
 The plan is kept in `family-plan.md` in your home folder, with one line for each person, like `- Sam: 3`. You can also change that file, or ask `family-agent` in a normal chat in the Hermes app. The bot reads it every minute. If a line has a mistake, the bot tells you and keeps the old plan.
@@ -98,9 +99,9 @@ Then each person does this:
 
 1. Tap **Join** under the bot's message in the group, press **Start** and choose their name. The bot tells you who has joined. Only people in the group can do this. If the button is far up, write `/join` in the group to get it again. For someone else, `/usage` shows you a private link that works for one person.
 2. On each computer where they use Antigravity, also if it is only controlled from a phone, save the `family-counter.js` file from the bot in Downloads, and paste the one line that the bot sends into Terminal or PowerShell. Nothing else has to be installed, because it uses the Node.js inside Antigravity.
-3. Restart Antigravity. A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 5 minutes (sending nothing when idle) and checks for signed updates once an hour.
+3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 5 minutes (sending nothing when idle) and checks for signed updates once an hour.
 
-They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer, save the file in Downloads again and paste the line with one more word: on a Mac, ` remove` at the very end, and on Windows, ` remove` right before ` | Out-Host`. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
+They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer: on a Mac, run `ELECTRON_RUN_AS_NODE=1 /Applications/Antigravity.app/Contents/MacOS/Antigravity ~/.family-counter/family-counter.js remove` (or `node ~/.family-counter/family-counter.js remove`); on Windows, run `& "$HOME\.family-counter\run.cmd" remove` in PowerShell. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
 
 Both lines were tried on real computers, a Mac and a PC with Windows.
 
@@ -136,7 +137,7 @@ The bot writes to you once about each problem, and only to you. It needs about 3
 
 **When there is a new version of the counter,** put it on this computer with `git pull` and the setup. You can try it on your own computers first, because `/counter` gives you the newest one and everyone else the last one that you released. The bot then asks you if it should go to everyone. After you tap **Yes, send it**, each computer takes it within about an hour. It checks that the version was signed on your computer, tries it, and keeps the old one if it doesn't work. The key for that is made in the setup and never leaves your computer.
 
-**To move existing counters from `ntfy.sh` to your own relay,** deploy `./relay/deploy.sh`, run `git pull` and `python3 family_limit.py setup`, and paste the `URL#secret` line printed by `deploy.sh` to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Each family computer verifies the signature, tests the new relay connection, and switches over automatically—nobody in the family has to run anything by hand. As soon as all of a person's active computers have reported on the new relay, the bot reads `ntfy.sh` one final time for them and stops polling `ntfy.sh`. `/usage` shows the live move progress until every computer has moved.
+**To move existing counters from `ntfy.sh` to your own relay,** deploy `./relay/deploy.sh`, run `git pull` and `python3 family_limit.py setup`, and paste the `URL#secret` line printed by `deploy.sh` to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Each family computer verifies the signature, tests the new relay connection, and switches over automatically—nobody in the family has to run anything by hand. As soon as all active computers have reported on the new relay (keeping a 30-day grace window for offline or legacy counters, or end early anytime with `/donemove`), the bot reads `ntfy.sh` one final time for them and stops polling `ntfy.sh`. `/usage` shows the live move progress until every computer has moved.
 
 **To move the bot to another computer,** copy the whole folder `~/.hermes/profiles/family-agent/family-limit` and the plan file, and run the setup there. Without that folder, everyone has to join and set up the counter again.
 
