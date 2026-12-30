@@ -3119,6 +3119,7 @@ class FamilyLimitTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as unauth:
             urllib.request.urlopen(f"{self.own_relay_url}/probe/json?poll=1&since=all", timeout=5)
         self.assertEqual(unauth.exception.code, 401)
+        unauth.exception.close()
         self.assertEqual(self.own_poll("probe"), [])
 
         # 3. Re-running setup on the same Mac preserves the existing relay config without re-claiming.
@@ -3453,6 +3454,110 @@ print("LOCK_OK")
         self.assertIn("LOCK_OK", res.stdout, res.stderr)
         self.assertAlmostEqual(self.saved()["people"][sam_code]["used"]["Gemini"], 0.0, places=6)
         self.assertEqual(self.pause(1), {}, "stale pause clobber self-healed to unpaused {}")
+
+    def test_ask_macos_ssh_and_osascript_fallback(self):
+        script = r"""
+import builtins, os, subprocess, sys
+import family_limit as fl
+
+fl.sys.platform = "darwin"
+for key in ("FAMILY_LIMIT_TELEGRAM", "SSH_CONNECTION", "SSH_TTY"):
+    os.environ.pop(key, None)
+
+calls = []
+def fake_run(cmd, **kw):
+    calls.append(cmd)
+    return next_result
+
+inputs = iter([])
+builtins.input = lambda q: next(inputs)
+fl.subprocess.run = fake_run
+
+# 1. Local macOS GUI Save returns osascript stdout without calling input().
+next_result = subprocess.CompletedProcess([], 0, stdout="https://relay.example#sec\n", stderr="")
+assert fl.ask("Prompt: ", "box") == "https://relay.example#sec"
+assert len(calls) == 1
+
+# 2. Local macOS GUI Cancel (-128) returns "" without falling back to input().
+next_result = subprocess.CompletedProcess([], 1, stdout="", stderr="execution error: User canceled. (-128)\n")
+assert fl.ask("Prompt: ", "box") == ""
+assert len(calls) == 2
+
+# 3. Headless macOS osascript failure (-1713) falls back to terminal input().
+next_result = subprocess.CompletedProcess([], 1, stdout="", stderr="execution error: No user interaction allowed. (-1713)\n")
+inputs = iter(["  https://relay.example#cli  "])
+assert fl.ask("Prompt: ", "box") == "https://relay.example#cli"
+assert len(calls) == 3
+
+# 4. OSError launching osascript falls back cleanly to terminal input().
+def boom(cmd, **kw):
+    calls.append(cmd)
+    raise OSError("no osascript")
+fl.subprocess.run = boom
+inputs = iter(["fallback-tok"])
+assert fl.ask("Prompt: ", "box") == "fallback-tok"
+assert len(calls) == 4
+
+# 5. Over SSH (SSH_CONNECTION / SSH_TTY), osascript is skipped completely and terminal input() is used.
+fl.subprocess.run = fake_run
+for ssh_var in ("SSH_CONNECTION", "SSH_TTY"):
+    os.environ[ssh_var] = "1"
+    inputs = iter([f"via-{ssh_var}"])
+    assert fl.ask("Prompt: ", "box") == f"via-{ssh_var}"
+    os.environ.pop(ssh_var)
+assert len(calls) == 4, f"osascript must not run over SSH: {calls}"
+print("ASK_OK")
+"""
+        res = self.run_python("-c", script)
+        self.assertIn("ASK_OK", res.stdout, res.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS launchd reload test")
+    def test_counter_macos_updated_defers_launchd_reload_and_traps_sigterm(self):
+        self.install_counter()
+        plist = self.sam / "Library/LaunchAgents/family-counter.plist"
+        task = plistlib.loads(plist.read_bytes())
+        self.assertTrue(task.get("AbandonProcessGroup"), task)
+
+        # Simulate launchd sending SIGTERM to the reloading shell during `launchctl bootout`,
+        # and make `bootstrap` succeed on the 2nd attempt to exercise the retry loop too.
+        (self.sam / "bin/launchctl").write_text(
+            '#!/bin/sh\n'
+            'echo "$@" >> "$HOME/launchctl.log"\n'
+            'if [ "$1" = "bootout" ]; then\n'
+            '  kill -TERM "$PPID" 2>/dev/null || true\n'
+            'elif [ "$1" = "bootstrap" ]; then\n'
+            '  c=$(cat "$HOME/boot_n" 2>/dev/null || echo 0)\n'
+            '  c=$((c + 1))\n'
+            '  echo "$c" > "$HOME/boot_n"\n'
+            '  [ "$c" -lt 2 ] && exit 5\n'
+            'fi\n'
+            'exit 0\n'
+        )
+        (self.sam / "bin/launchctl").chmod(0o755)
+        log = self.sam / "launchctl.log"
+        log.write_text("")
+        # Force PLIST rewrite during `updated` (as happens on StartInterval/AbandonProcessGroup upgrades).
+        plist.write_text("<plist/>", encoding="utf-8")
+        # Clear `reported` so updated()'s check() must post to the relay before bootout fires.
+        (self.sam / ".family-counter/reported").unlink(missing_ok=True)
+        before_reports = len(self.reports())
+
+        self.node(self.installed, "updated")
+        self.assertGreater(len(self.reports()), before_reports, "updated() finishes check() and reports before reload")
+
+        end = time.time() + 10
+        while time.time() < end:
+            entries = log.read_text().splitlines()
+            if sum(1 for line in entries if line.startswith("bootstrap gui/")) >= 2:
+                break
+            time.sleep(0.05)
+        entries = log.read_text().splitlines()
+        self.assertTrue(any(line.startswith("bootout gui/") for line in entries), entries)
+        self.assertGreaterEqual(sum(1 for line in entries if line.startswith("bootstrap gui/")), 2,
+                                f"bootstrap must survive SIGTERM during bootout: {entries}")
+        reloaded = plistlib.loads(plist.read_bytes())
+        self.assertEqual(reloaded["StartInterval"], 300)
+        self.assertTrue(reloaded.get("AbandonProcessGroup"))
 
 
 if __name__ == "__main__":

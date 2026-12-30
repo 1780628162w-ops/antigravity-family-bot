@@ -730,8 +730,9 @@ async function update() {
 async function updated() {
   fs.rmSync(file('states.json'), { force: true }); // It may have repaired the problem.
   fs.rmSync(file('synced'), { force: true });
-  register();
+  const reload = register({ deferReload: true });
   await check();
+  if (reload) spawn('sh', ['-c', DARWIN_RELOAD, '_', TASK, PLIST], { detached: true, stdio: 'ignore' }).unref();
 }
 
 const signed = (version, { program, signature }) => {
@@ -861,8 +862,11 @@ function write(f, text) {
   return true;
 }
 
+const DARWIN_RELOAD = 'trap "" TERM; launchctl bootout "gui/$(id -u)/$1"; '
+  + 'for i in 1 2 3 4 5 6 7 8 9 10; do launchctl bootstrap "gui/$(id -u)" "$2" && break; sleep 1; done';
+
 // Makes Antigravity run the counter, and the computer the 5-minute background check.
-function register() {
+function register({ deferReload = false } = {}) {
   const hooks = readHooks();
   const run = [{ type: 'command', command: command(), timeout: 15 }];
   hooks['family-counter'] = Object.fromEntries(EVENTS.map((event) => [event, run]));
@@ -873,10 +877,9 @@ function register() {
     if (write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
       + '\n<key>ProgramArguments</key><array>' + [node(), COUNTER, 'check'].map(xml).join('') + '</array>\n'
       + '<key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key>' + xml('1') + '</dict>\n'
-      + '<key>StartInterval</key><integer>300</integer>\n</dict></plist>\n')) {
-      stopTask();
-      // The old one can take a moment to stop.
-      spawnSync('sh', ['-c', 'for i in 1 2 3 4 5; do launchctl bootstrap gui/$(id -u) "$0" && break; sleep 1; done', PLIST]);
+      + '<key>StartInterval</key><integer>300</integer>\n<key>AbandonProcessGroup</key><true/>\n</dict></plist>\n')) {
+      if (deferReload) return true;
+      spawnSync('sh', ['-c', DARWIN_RELOAD, '_', TASK, PLIST]);
     }
   } else if (process.platform === 'win32') {
     // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
@@ -893,6 +896,7 @@ function register() {
       if (made.status === 0) fs.writeFileSync(file('task'), task);
     }
   }
+  return false;
 }
 
 function stopTask() {

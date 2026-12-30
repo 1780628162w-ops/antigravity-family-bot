@@ -131,7 +131,8 @@ class RelayTest(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, resp.read().decode("utf-8")
         except urllib.error.HTTPError as err:
-            return err.code, err.read().decode("utf-8")
+            with err:
+                return err.code, err.read().decode("utf-8")
 
     def claim(self, tok: str, base: str | None = None, bearer: str | None = None, **extra) -> int:
         return self.req("/_claim", "POST", json.dumps({"token": tok, **extra}).encode(), token=bearer, base=base)[0]

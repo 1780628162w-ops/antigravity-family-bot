@@ -405,6 +405,7 @@ def send(bot, chat, text):
         for part in parts_of(text):
             telegram(bot["token"], "sendMessage", chat_id=chat, text=part)
     except urllib.error.HTTPError as error:
+        error.close()
         return error.code in (400, 403)  # They have not started the bot, or have blocked it.
     except OFFLINE:
         return False
@@ -2173,11 +2174,13 @@ def claim_relay(url):
     try:
         post(f"{base}/_claim", json.dumps(payload).encode("utf-8"), "application/json", wait=30)
     except urllib.error.HTTPError as error:
-        if error.code == 401:
+        code = error.code
+        error.close()
+        if code == 401:
             raise RuntimeError("The claim secret is wrong. Paste the whole URL#secret from deploy.") from None
-        if error.code in (403, 409):
+        if code in (403, 409):
             raise RuntimeError("This relay is already claimed.") from None
-        raise RuntimeError(f"Could not claim relay ({error.code}).") from None
+        raise RuntimeError(f"Could not claim relay ({code}).") from None
     except OFFLINE as error:
         raise RuntimeError(f"Could not connect to relay: {error}") from None
     return {"url": base, "token": new_token}
@@ -2247,8 +2250,8 @@ def show_commands(bot):
     telegram(bot["token"], "setMyCommands", commands=[usage], scope={"type": "all_group_chats"})
     try:
         telegram(bot["token"], "setMyCommands", commands=owner, scope={"type": "chat", "chat_id": bot["owner"]})
-    except urllib.error.HTTPError:
-        pass  # Telegram allows this only after the owner has tapped Start.
+    except urllib.error.HTTPError as error:
+        error.close()  # Telegram allows this only after the owner has tapped Start.
 
 
 def who_is(token):
@@ -2256,18 +2259,25 @@ def who_is(token):
         return telegram(token, "getMe")
     except urllib.error.HTTPError as error:
         if error.code in (400, 401, 404):
+            error.close()
             return None
         raise
 
 
 def ask(question, box):
-    if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
+    if sys.platform == "darwin" and not any(os.environ.get(v) for v in ("FAMILY_LIMIT_TELEGRAM", "SSH_CONNECTION", "SSH_TTY")):
         try:
-            return input(question).strip()
-        except EOFError:
+            result = subprocess.run(["osascript", "-e", box], capture_output=True, text=True)
+        except OSError:
+            result = None
+        if result and not result.returncode:
+            return result.stdout.strip()
+        if result and "(-128)" in result.stderr:  # User explicitly clicked Cancel / pressed Escape.
             return ""
-    result = subprocess.run(["osascript", "-e", box], capture_output=True, text=True)
-    return "" if result.returncode else result.stdout.strip()
+    try:
+        return input(question).strip()
+    except EOFError:
+        return ""
 
 
 TOKEN_BOX = '''
