@@ -62,7 +62,7 @@ It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a o
 python3 family_limit.py setup
 ```
 
-When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, re-run `./relay/deploy.sh` with a new `CLAIM_SECRET` (or your saved secret), and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
+When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, re-run `CLAIM_SECRET=<new-secret> ./relay/deploy.sh` (or use your saved secret), and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
 
 **6. Open the link that it prints and tap Start.** The bot knows you from Hermes' own list of allowed users, `TELEGRAM_ALLOWED_USERS` in `~/.hermes/.env`. The first one there must be you.
 
@@ -101,7 +101,7 @@ Then each person does this:
 2. On each computer where they use Antigravity, also if it is only controlled from a phone, save the `family-counter.js` file from the bot in Downloads, and paste the one line that the bot sends into Terminal or PowerShell. Nothing else has to be installed, because it uses the Node.js inside Antigravity.
 3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 5 minutes (sending nothing when idle) and checks for signed updates once an hour.
 
-They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer: on a Mac, run `ELECTRON_RUN_AS_NODE=1 /Applications/Antigravity.app/Contents/MacOS/Antigravity ~/.family-counter/family-counter.js remove` (or `node ~/.family-counter/family-counter.js remove`); on Windows, run `& "$HOME\.family-counter\run.cmd" remove` in PowerShell. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
+They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer: run `~/.family-counter/run remove` in Terminal on a Mac, or `& "$HOME\.family-counter\run.cmd" remove` in PowerShell on Windows. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
 
 Both lines were tried on real computers, a Mac and a PC with Windows.
 
@@ -123,7 +123,7 @@ Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) i
 
 ## Broken counters and new versions
 
-Every 5 minutes, each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, sending nothing over the network when idle. Once an hour it checks for signed counter updates and compares how many requests Antigravity recorded with how many were counted:
+Every 5 minutes, each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, compares how many requests Antigravity recorded with how many were counted, and sends nothing over the network when idle (checking once an hour for signed counter updates):
 
 | Did Antigravity work? | Was it counted? | What you hear |
 | --- | --- | --- |

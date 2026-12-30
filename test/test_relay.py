@@ -1,6 +1,7 @@
 import datetime
 import io
 import json
+import operator
 import os
 import secrets
 import socket
@@ -11,6 +12,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -30,6 +32,9 @@ def serve(test, server):
     return f"http://127.0.0.1:{server.server_address[1]}"
 
 
+FakeFieldFilter = namedtuple("FakeFieldFilter", "field_path op_string value")
+
+
 class FakeSnap:
     def __init__(self, data: dict | None, reference=None):
         self._data = dict(data) if data is not None else None
@@ -41,20 +46,16 @@ class FakeSnap:
 
 
 class FakeQuery:
+    _OPS = {">=": operator.ge, "<": operator.lt}
+
     def __init__(self, entries: list[tuple[str, dict, "FakeDocRef"]]):
         self._entries = entries
 
     def where(self, *, filter):
         assert filter.field_path == "__name__", f"Firestore Enterprise queries must use primary key __name__, got {filter.field_path}"
         assert isinstance(filter.value, FakeDocRef), f"__name__ filter value must be a DocumentReference, got {type(filter.value)}"
-        target = filter.value._path
-        if filter.op_string == ">=":
-            kept = [e for e in self._entries if e[0] >= target]
-        elif filter.op_string == "<":
-            kept = [e for e in self._entries if e[0] < target]
-        else:
-            raise AssertionError(f"Unsupported op {filter.op_string}")
-        return FakeQuery(kept)
+        op = self._OPS[filter.op_string]
+        return FakeQuery([e for e in self._entries if op(e[0], filter.value._path)])
 
     def order_by(self, field: str, direction: str = "ASCENDING"):
         assert field == "__name__", f"Firestore Enterprise order_by must use __name__, got {field}"
@@ -98,29 +99,12 @@ class FakeColRef:
         return FakeQuery(entries).where(**kwargs)
 
 
-class FakeWriteBatch:
-    def __init__(self):
-        self._ops = []
-
-    def delete(self, ref: FakeDocRef):
-        self._ops.append(ref)
+class FakeWriteBatch(list):
+    delete = list.append
 
     def commit(self):
-        for ref in self._ops:
+        for ref in self:
             ref.delete()
-
-
-class FakeTransaction:
-    def __init__(self, lock: threading.Lock):
-        self.lock = lock
-
-    def set(self, ref: FakeDocRef, data: dict):
-        ref.set(data)
-
-
-class FakeFieldFilter:
-    def __init__(self, field_path: str, op_string: str, value):
-        self.field_path, self.op_string, self.value = field_path, op_string, value
 
 
 class FakeFirestoreClient:
@@ -134,7 +118,10 @@ class FakeFirestoreClient:
 
     def transaction(self):
         self.tx_count += 1
-        return FakeTransaction(self._lock)
+        return self
+
+    def set(self, ref: FakeDocRef, data: dict):
+        ref.set(data)
 
     def batch(self):
         return FakeWriteBatch()
@@ -146,8 +133,8 @@ class FakeFirestoreModule:
 
     @staticmethod
     def transactional(fn):
-        def wrapped(tx: FakeTransaction):
-            with tx.lock:
+        def wrapped(tx: FakeFirestoreClient):
+            with tx._lock:
                 return fn(tx)
         return wrapped
 
@@ -174,6 +161,11 @@ class RelayTest(unittest.TestCase):
     def claim(self, tok: str, base: str | None = None, bearer: str | None = None, **extra) -> int:
         return self.req("/_claim", "POST", json.dumps({"token": tok, **extra}).encode(), token=bearer, base=base)[0]
 
+    def claim_new(self, base: str | None = None) -> str:
+        tok = secrets.token_urlsafe(24)
+        self.assertEqual(self.claim(tok, base=base), 200)
+        return tok
+
     def messages(self, path: str, tok: str) -> list[str]:
         code, body = self.req(path, token=tok)
         self.assertEqual(code, 200)
@@ -181,7 +173,7 @@ class RelayTest(unittest.TestCase):
 
     def test_health_requires_no_token_before_and_after_claim(self):
         self.assertEqual(self.req("/_health"), (200, "ok\n"))
-        self.assertEqual(self.claim(secrets.token_urlsafe(24)), 200)
+        self.claim_new()
         self.assertEqual(self.req("/_health"), (200, "ok\n"))
         self.assertEqual(self.req("/_health", token="wrong-token-123"), (200, "ok\n"))
 
@@ -199,13 +191,8 @@ class RelayTest(unittest.TestCase):
         # Concurrent first-claim race: 10 threads try to claim simultaneously; exactly 1 wins (200), 9 get 409.
         tokens = [f"candidate-token-{i:02d}-{secrets.token_hex(4)}" for i in range(10)]
         barrier = threading.Barrier(10)
-
-        def try_claim(candidate: str):
-            barrier.wait()
-            return self.claim(candidate)
-
         with ThreadPoolExecutor(10) as pool:
-            results = list(pool.map(try_claim, tokens))
+            results = list(pool.map(lambda c: (barrier.wait(), self.claim(c))[1], tokens))
         self.assertEqual(sorted(results), [200] + [409] * 9)
         tok1 = tokens[results.index(200)]
 
@@ -220,13 +207,10 @@ class RelayTest(unittest.TestCase):
     def test_claim_secret_required_and_fail_closed_on_cloud_run(self):
         base = serve(self, relay_main.create_server(store=relay_main.MemoryStore(), claim_secret="deploy-secret-99"))
         tok = secrets.token_urlsafe(24)
-        # Missing or wrong claim secret returns 401 and leaves the relay unclaimed (403 on data endpoints).
-        self.assertEqual(self.claim(tok, base=base), 401)
-        self.assertEqual(self.claim(tok, base=base, claim="wrong"), 401)
-        self.assertEqual(self.claim(tok, base=base, claim=123), 401)
+        for bad in ({}, {"claim": "wrong"}, {"claim": 123}):
+            self.assertEqual(self.claim(tok, base=base, **bad), 401)
         self.assertEqual(self.req("/t1/json?poll=1&since=all", token=tok, base=base)[0], 403)
 
-        # Correct claim secret succeeds once; second attempt returns 409.
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 200)
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 409)
         self.assertEqual(self.req("/t1", "POST", b"ok", token=tok, base=base)[0], 200)
@@ -237,15 +221,12 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.req("/t1/json?poll=1&since=all", token=tok, base=closed)[0], 403)
 
     def test_publish_and_poll_multi_topic_ndjson_and_since_modes(self):
-        tok = secrets.token_urlsafe(24)
-        self.assertEqual(self.claim(tok), 200)
+        tok = self.claim_new()
 
-        # Missing, wrong, or non-Bearer auth headers get 401.
         self.assertEqual(self.req("/t1", "POST", b"x")[0], 401)
         self.assertEqual(self.req("/t1", "POST", b"x", token="wrong-token-000")[0], 401)
         self.assertEqual(self.req("/t1", "POST", b"x", headers={"Authorization": f"Basic {tok}"})[0], 401)
 
-        # Publish multiple messages across topics, including same-second messages on t1-pause.
         self.now = 1_770_000_100.0
         c1, b1 = self.req("/t1", "POST", b'{"use":[[0,"gemini",1,100,0,10]]}', token=tok)
         self.assertEqual(c1, 200)
@@ -254,7 +235,7 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(m1["id"])
 
         self.req("/t1-pause", "POST", b'{"gemini":{"until":1900000000}}', token=tok)
-        self.req("/t1-pause", "POST", b"{}", token=tok)  # Same unix second!
+        self.req("/t1-pause", "POST", b"{}", token=tok)  # Same unix second.
 
         self.now = 1_770_003_700.0  # +1 hour
         self.req("/t2", "POST", b"msg-t2", token=tok)
@@ -262,43 +243,30 @@ class RelayTest(unittest.TestCase):
         self.now = 1_770_007_300.0  # +2 hours
         self.req("/t1", "POST", b"msg-t1-later", token=tok)
 
-        # Multi-topic poll (and duplicate topic in URL) returns ordered NDJSON without duplicates.
         code, body = self.req("/t1,t2,t1/json?poll=1&since=12h", token=tok)
         self.assertEqual(code, 200)
         self.assertEqual([(r["topic"], r["message"]) for r in map(json.loads, body.splitlines())], [
-            ("t1", '{"use":[[0,"gemini",1,100,0,10]]}'),
-            ("t2", "msg-t2"),
-            ("t1", "msg-t1-later"),
+            ("t1", '{"use":[[0,"gemini",1,100,0,10]]}'), ("t2", "msg-t2"), ("t1", "msg-t1-later"),
         ])
-
-        # since=<unix_sec> is inclusive.
         self.assertEqual(self.messages("/t1,t2/json?poll=1&since=1770003700", tok), ["msg-t2", "msg-t1-later"])
-
-        # since=1h excludes messages strictly older than 1 hour (3601s ago) while keeping recent ones.
         self.now = 1_770_007_301.0
         self.assertEqual(self.messages("/t1,t2/json?poll=1&since=1h", tok), ["msg-t1-later"])
-
-        # since=latest returns strictly the newest message even when multiple landed in the same second.
         self.assertEqual(self.messages("/t1-pause/json?poll=1&since=latest", tok), ["{}"])
 
     def test_twelve_hour_retention_cutoff(self):
-        tok = secrets.token_urlsafe(24)
-        self.claim(tok)
-
+        tok = self.claim_new()
         self.now = 1_770_000_000.0
         self.req("/t1", "POST", b"expired-soon", token=tok)
         self.now += 6 * 3600
         self.req("/t1", "POST", b"still-fresh", token=tok)
-        self.now += 6 * 3600 + 1  # T0 + 12h + 1s
+        self.now += 6 * 3600 + 1
 
         for query in ("since=all", "since=24h", "since=0", "since=latest"):
             self.assertEqual(self.messages(f"/t1/json?poll=1&{query}", tok), ["still-fresh"])
 
     def test_topic_validation_body_size_limits_and_poll_validation(self):
-        tok = secrets.token_urlsafe(24)
-        self.claim(tok)
+        tok = self.claim_new()
 
-        # Reserved / Firestore-reserved (__.*__) / malformed topics.
         for bad_path in ("/_health", "/__name__", "/__reserved__", "/bad..dot", "/" + "a" * 65, "/bad$char"):
             self.assertEqual(self.req(bad_path, "POST", b"x", token=tok)[0], 400, bad_path)
         self.assertEqual(self.req("/nested/path", "POST", b"x", token=tok)[0], 404)
@@ -310,14 +278,13 @@ class RelayTest(unittest.TestCase):
                       "/t1/json?poll=1&since=99999999999", "/t1/json?poll=1&since=1234567890123", "/t1/json?poll=1&since=1000000h"):
             self.assertEqual(self.req(query, token=tok)[0], 400, query)
 
-        # 4096 bytes accepted; 4097 bytes rejected with 413; base64url topic starting with '_' accepted.
         self.assertEqual(self.req("/t1", "POST", b"a" * 4096, token=tok)[0], 200)
         self.assertEqual(self.req("/t1", "POST", b"a" * 4097, token=tok)[0], 413)
         underscore_topic = "_" + "A" * 31
         self.assertEqual(self.req(f"/{underscore_topic}", "POST", b"ok", token=tok)[0], 200)
         self.assertEqual(self.req(f"/{underscore_topic}/json?poll=1&since=latest", token=tok)[0], 200)
 
-        # Truncated POST body (client claims Content-Length: 20 but closes after 4 bytes) returns 400 and is not stored.
+        # Truncated POST body (Content-Length: 20, closes after 4 bytes) returns 400 and is not stored.
         host, port = "127.0.0.1", int(self.base.rsplit(":", 1)[1])
         with socket.create_connection((host, port), timeout=5) as sock:
             sock.sendall(f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\n"
@@ -330,84 +297,67 @@ class RelayTest(unittest.TestCase):
     def test_server_side_rate_limit_and_sanitized_storage_errors(self):
         store = relay_main.MemoryStore(clock=lambda: self.now, max_posts_per_topic_day=2)
         base = serve(self, relay_main.create_server(store=store))
-        tok = secrets.token_urlsafe(24)
-        self.assertEqual(self.claim(tok, base=base), 200)
+        tok = self.claim_new(base)
         self.assertEqual(self.req("/t1", "POST", b"one", token=tok, base=base)[0], 200)
         self.assertEqual(self.req("/t1", "POST", b"two", token=tok, base=base)[0], 200)
         self.assertEqual(self.req("/t1", "POST", b"three", token=tok, base=base)[0], 429)
         self.assertEqual(self.req("/t2", "POST", b"other-topic", token=tok, base=base)[0], 200)
-        # Next UTC day resets the counter.
         self.now += 86400
         self.assertEqual(self.req("/t1", "POST", b"next-day", token=tok, base=base)[0], 200)
 
         # Storage failure returns 503 JSON and never leaks secret topic name into stderr.
         secret_topic = "secret_user_topic_xyz987"
-
-        def boom(*_args, **_kwargs):
-            raise RuntimeError(f"Firestore 429 at projects/p/databases/db/documents/topics/{secret_topic}/messages/1")
-
-        store.poll = boom
+        store.poll = lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError(f"Firestore 429 at projects/p/databases/db/documents/topics/{secret_topic}/messages/1"))
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
             code, body = self.req(f"/{secret_topic}/json?poll=1&since=all", token=tok, base=base)
-        self.assertEqual(code, 503)
-        self.assertEqual(json.loads(body), {"error": "storage_unavailable"})
+        self.assertEqual((code, json.loads(body)), (503, {"error": "storage_unavailable"}))
         self.assertIn("RuntimeError", err_buf.getvalue())
         self.assertNotIn(secret_topic, err_buf.getvalue())
 
     def test_firestore_store_primary_key_queries_and_opportunistic_cleanup(self):
         fs_store = relay_main.FirestoreStore(
-            FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now,
-            cleanup_interval=0.0, cleanup_batch=2,
+            FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now, cleanup_interval=0.0, cleanup_batch=2,
         )
         reads = []
         config = fs_store._config
         fs_store._config = lambda: reads.append(1) or config()
 
-        h1 = relay_main.sha256_hex("token-one-12345")
-        h2 = relay_main.sha256_hex("token-two-67890")
+        h1, h2 = relay_main.sha256_hex("token-one-12345"), relay_main.sha256_hex("token-two-67890")
         self.assertEqual(fs_store.verify_token(h1), "unclaimed")
         self.assertTrue(fs_store.claim(h1))
         tx_after_claim = fs_store._client.tx_count
         self.assertFalse(fs_store.claim(h2))
-        self.assertEqual(fs_store._client.tx_count, tx_after_claim, "cached claimed hash must avoid extra Firestore transactions")
+        self.assertEqual(fs_store._client.tx_count, tx_after_claim)
         self.assertEqual(fs_store.verify_token(h1), "ok")
         reads.clear()
-        for _ in range(20):  # Wrong tokens from the internet must not cost a Firestore read each.
+        for _ in range(20):
             self.assertEqual(fs_store.verify_token(h2), "unauthorized")
         self.assertEqual(reads, [])
 
-        # Publish 3 messages at T0, then advance past 12h retention and publish a fresh message.
         m1 = fs_store.publish("sam", "old-1")
         m2 = fs_store.publish("sam", "old-2")
         m3 = fs_store.publish("sam", "old-3")
-        stored_doc = fs_store._client.docs[f"smoke_topics/sam/messages/{m2['id']}"]
-        self.assertIsInstance(stored_doc["expire_at"], datetime.datetime)
-        self.assertEqual(stored_doc["expire_at"].tzinfo, datetime.timezone.utc)
+        self.assertEqual(fs_store._client.docs[f"smoke_topics/sam/messages/{m2['id']}"]["expire_at"].tzinfo, datetime.timezone.utc)
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["old-1", "old-2", "old-3"])
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["old-3"])
 
         self.now += 12 * 3600 + 5
         m4 = fs_store.publish("sam", "fresh-4")
-        # cleanup_batch=2 swept 2 expired docs on publish; next poll sweeps the 3rd.
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["fresh-4"])
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["fresh-4"])
         remaining_ids = [k.rsplit("/", 1)[1] for k in fs_store._client.docs if k.startswith("smoke_topics/sam/messages/")]
-        self.assertEqual(remaining_ids, [m4["id"]], f"expired docs must be cleaned up: {remaining_ids} ({m1['id']}, {m3['id']})")
+        self.assertEqual(remaining_ids, [m4["id"]], (m1["id"], m3["id"]))
 
     def test_deploy_sh_lossless_redeploy_preserves_claim_secret(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            relay_copy = tmp_path / "relay"
-            relay_copy.mkdir()
-            for name in ("deploy.sh", "firestore.rules", "requirements.txt", "main.py"):
-                (relay_copy / name).write_text((PROJECT / "relay" / name).read_text(encoding="utf-8"), encoding="utf-8")
-            (relay_copy / "deploy.sh").chmod(0o755)
-
-            fake_bin = tmp_path / "bin"
+            deploy_sh = tmp_path / "deploy.sh"
+            deploy_sh.write_text((PROJECT / "relay/deploy.sh").read_text(encoding="utf-8"), encoding="utf-8")
+            deploy_sh.chmod(0o755)
+            fake_bin, gcloud_log, state_file = tmp_path / "bin", tmp_path / "gcloud.log", tmp_path / "deployed"
             fake_bin.mkdir()
-            gcloud_log = tmp_path / "gcloud.log"
-            state_file = tmp_path / "deployed"
             (fake_bin / "gcloud").write_text(
                 "#!/usr/bin/env bash\n"
                 f"echo \"$*\" >> {json.dumps(str(gcloud_log))}\n"
@@ -418,50 +368,41 @@ class RelayTest(unittest.TestCase):
                 "  'resource-manager tags bindings list'*'preferred-region'*) echo 'p/gcp-preferred-region/us-east1' ;;\n"
                 "  'firestore databases describe'*) echo 'NOT_FOUND: database does not exist' >&2; exit 1 ;;\n"
                 "  'run services describe'*)\n"
-                "    if [ -n \"${SIMULATE_RUN_ERR:-}\" ]; then echo 'PERMISSION_DENIED: auth failed' >&2; exit 1; fi\n"
-                f"    if [ -f {json.dumps(str(state_file))} ]; then echo 'https://family-relay.run.app'; else echo 'Cannot find service [family-relay]' >&2; exit 1; fi ;;\n"
-                "  'alpha run deploy'*)\n"
-                f"    touch {json.dumps(str(state_file))} ;;\n"
-                "esac\n"
-                "exit 0\n",
-                encoding="utf-8",
-            )
+                "    [ -z \"${SIMULATE_RUN_ERR:-}\" ] || { echo 'PERMISSION_DENIED: auth failed' >&2; exit 1; }\n"
+                f"    [ -f {json.dumps(str(state_file))} ] && echo 'https://family-relay.run.app' || {{ echo 'Cannot find service' >&2; exit 1; }} ;;\n"
+                f"  'alpha run deploy'*) touch {json.dumps(str(state_file))} ;;\n"
+                "esac\n", encoding="utf-8")
             (fake_bin / "gcloud").chmod(0o755)
-            # Shim python3 only for `-m pip install` while delegating secrets generation to real python3.
             (fake_bin / "python3").write_text(
-                f"#!/usr/bin/env bash\nif [ \"${{1:-}}\" = '-m' ] && [ \"${{2:-}}\" = 'pip' ]; then mkdir -p vendor; exit 0; fi\nexec {json.dumps(sys.executable)} \"$@\"\n",
-                encoding="utf-8",
-            )
+                f"#!/usr/bin/env bash\n[ \"${{1:-}} ${{2:-}}\" = '-m pip' ] && {{ mkdir -p vendor; exit 0; }}\nexec {json.dumps(sys.executable)} \"$@\"\n",
+                encoding="utf-8")
             (fake_bin / "python3").chmod(0o755)
-            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
-            env.pop("CLAIM_SECRET", None)
+            base_env = {k: v for k, v in os.environ.items() if k != "CLAIM_SECRET"}
+            base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
 
-            # 1. Initial deploy generates CLAIM_SECRET, creates Enterprise DB without realtime flag, skips TTL on Starter Tier.
-            first = subprocess.run(["bash", str(relay_copy / "deploy.sh")], env=env, capture_output=True, text=True)
+            def run_deploy(**extra):
+                gcloud_log.write_text("", encoding="utf-8")
+                res = subprocess.run(["bash", str(deploy_sh)], env={**base_env, **extra}, capture_output=True, text=True)
+                return res, gcloud_log.read_text(encoding="utf-8")
+
+            first, log1 = run_deploy()
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertIn("Deployed unclaimed relay at: https://family-relay.run.app", first.stdout)
             self.assertIn("https://family-relay.run.app#", first.stdout)
-            log1 = gcloud_log.read_text(encoding="utf-8")
             self.assertNotIn("--enable-realtime-updates", log1)
             self.assertNotIn("ttls update", log1)
             self.assertIn("CLAIM_SECRET=", log1)
 
-            # 2. Re-deploy on an existing service preserves CLAIM_SECRET (not overwritten in --update-env-vars).
-            gcloud_log.write_text("", encoding="utf-8")
-            second = subprocess.run(["bash", str(relay_copy / "deploy.sh")], env=env, capture_output=True, text=True)
+            second, log2 = run_deploy()
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertIn("Updated existing relay at: https://family-relay.run.app", second.stdout)
             self.assertNotIn("Deployed unclaimed relay", second.stdout)
-            log2 = gcloud_log.read_text(encoding="utf-8")
             self.assertNotIn("CLAIM_SECRET=", log2)
 
-            # 3. Non-NOT_FOUND error on `run services describe` aborts instead of silently rotating CLAIM_SECRET.
-            gcloud_log.write_text("", encoding="utf-8")
-            third = subprocess.run(["bash", str(relay_copy / "deploy.sh")],
-                                   env={**env, "SIMULATE_RUN_ERR": "1"}, capture_output=True, text=True)
+            third, log3 = run_deploy(SIMULATE_RUN_ERR="1")
             self.assertNotEqual(third.returncode, 0)
             self.assertIn("PERMISSION_DENIED", third.stderr)
-            self.assertNotIn("alpha run deploy", gcloud_log.read_text(encoding="utf-8"))
+            self.assertNotIn("alpha run deploy", log3)
 
 
 if __name__ == "__main__":

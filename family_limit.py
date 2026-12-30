@@ -10,8 +10,9 @@ tells each person when their Pros are half used and used up, and the counter
 then pauses them. The family's group hears about the whole plan, and the owner
 gets the week's total an hour before each reset.
 
-Each counter also checks itself once an hour, and the owner hears when one is
-broken. A new version of the counter goes to everyone when the owner says yes.
+Each counter also checks local logs every 5 minutes and updates once an hour,
+and the owner hears when one is broken. A new version of the counter goes to
+everyone when the owner says yes.
 
 Commands and numbers are answered here, without AI. Anything else goes to the
 Hermes profile "family-agent" with all of its tools off, so that nobody in the
@@ -21,6 +22,7 @@ checks it and changes the plan.
 """
 
 import base64
+import contextlib
 import copy
 import datetime
 import gzip
@@ -141,26 +143,22 @@ def finite(value, low=None, high=None):
 def ensure_private_dir(folder):
     folder.mkdir(parents=True, exist_ok=True)
     if folder == FOLDER and os.name != "nt":
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(folder, 0o700)
-        except OSError:
-            pass
 
 
 def load(path):
-    if not path.exists():
-        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return data
         raise ValueError("expected JSON object")
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError) as error:
         backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
-        try:
+        with contextlib.suppress(OSError):
             shutil.copyfile(path, backup)
-        except OSError:
-            pass
         log_event(f"corrupted state file {path.name} ({type(error).__name__}); backed up to {backup.name}")
         return {}
 
@@ -214,18 +212,12 @@ def save(path, data):
 def hermes_setting(name):
     """A setting of the owner's own Hermes bot."""
     env = HERMES / ".env"
-    for line in env.read_text(encoding="utf-8").splitlines() if env.exists() else []:
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, found, value = line.partition("=")
-        key = re.sub(r"^export\s+", "", key.strip())
-        if found and key == name:
+    for line in env.read_text(encoding="utf-8").splitlines() if env.exists() else ():
+        key, found, value = line.strip().partition("=")
+        if not key.startswith("#") and found and re.sub(r"^export\s+", "", key.strip()) == name:
             value = value.strip()
-            if value[:1] in ("\"", "'") and value[:1] in value[1:]:
-                value = value[1:value.index(value[0], 1)]
-            else:
-                value = value.split("#", 1)[0].strip()
+            q = value[:1]
+            value = value[1:value.index(q, 1)] if q in ("\"", "'") and q in value[1:] else value.split("#", 1)[0]
             return value.replace(" ", "")
     return ""
 
@@ -246,24 +238,22 @@ def read_quota():
     """Each weekly quota with the part that is left (0 to 1) and its reset time.
 
     A family group shares one quota, so this is the total for everyone.
-    Only weekly buckets (gemini-weekly, 3p-weekly) are read; 5-hour limits are strictly ignored.
+    Only weekly buckets (gemini-weekly, 3p-weekly) are read; 5-hour limits are ignored.
     """
     agy = find_command("agy", Path.home() / ".gemini/bin/agy")
     # Without --log-file, every run would leave a log file behind.
     result = subprocess.run([agy, "--log-file", os.devnull, "usage", "--json"], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
-        detail = (result.stderr or result.stdout or "").strip().splitlines()[:1]
-        msg = f" (exit {result.returncode}: {detail[0][:120]})" if detail else f" (exit {result.returncode})"
-        raise RuntimeError("agy could not read the quota" + msg)
+        line = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[0][:120]
+        raise RuntimeError(f"agy could not read the quota (exit {result.returncode}{': ' + line if line else ''})")
     found = {}
     for group in json.loads(result.stdout)["command"]["data"]["groups"]:
         for bucket in group.get("buckets", []):
-            bucket_id = bucket.get("id")
-            window = str(bucket.get("window") or "weekly").lower()
-            reset = bucket.get("reset_time")
-            if (not isinstance(bucket_id, str) or bucket_id not in QUOTAS or bucket.get("disabled")
-                    or window != "weekly" or not isinstance(reset, str) or QUOTAS[bucket_id] in found):
+            bid, reset = bucket.get("id"), bucket.get("reset_time")
+            name = QUOTAS.get(bid) if isinstance(bid, str) else None
+            if (not name or name in found or bucket.get("disabled")
+                    or str(bucket.get("window") or "weekly").lower() != "weekly" or not isinstance(reset, str)):
                 continue
             left = bucket.get("remaining_fraction")
             if left is not None:
@@ -271,10 +261,10 @@ def read_quota():
                     continue
                 left = 0.0 if left <= 0 else 1.0 if left >= 1 else float(left)
             try:
-                seconds(reset)  # Validate timestamp format before accepting the bucket.
+                seconds(reset)
             except ValueError:
                 continue
-            found[QUOTAS[bucket_id]] = (QUOTAS[bucket_id], left, reset)
+            found[name] = (name, left, reset)
     return list(found.values())
 
 
@@ -319,13 +309,8 @@ def quota_line(name, left, reset):
 
 
 def seconds(utc):
-    raw = str(utc).strip()
-    if raw.endswith(("Z", "z")):
-        raw = raw[:-1] + "+00:00"
-    parsed = datetime.datetime.fromisoformat(raw)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-    return int(parsed.timestamp())
+    parsed = datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", str(utc).strip()))
+    return int((parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).timestamp())
 
 
 def local_time(utc):
@@ -352,24 +337,20 @@ def steady(readings, recent, fetched_at=None, quotas=None, omitted=None):
         if isinstance(quotas, dict) and isinstance(quotas.get(name), dict) and now < quotas[name].get("since", 0):
             continue  # Ignore a stale reading captured before a concurrent /reset.
         reset_at = seconds(reset)
-        same_week = [reading for reading in recent.get(name, [])
-                     if reading[2] == reset or abs(seconds(reading[2]) - reset_at) < 3600]
+        same_week = [r for r in recent.get(name, []) if r[2] == reset or abs(seconds(r[2]) - reset_at) < 3600]
         if left is None:  # Google can leave out the number when nothing is left.
-            if same_week and same_week[-1][1] <= 0.05:
-                left = 0.0
-            elif omitted is not None:
-                prev = omitted.get(name)
-                count = (prev[1] + 1) if (isinstance(prev, list) and len(prev) == 2 and abs(seconds(prev[0]) - reset_at) < 3600) else 1
-                omitted[name] = [reset, count]
-                if count < 2:
+            prev = omitted.get(name) if omitted is not None else None
+            count = (prev[1] + 1) if isinstance(prev, list) and len(prev) == 2 and abs(seconds(prev[0]) - reset_at) < 3600 else 1
+            if not (same_week and same_week[-1][1] <= 0.05):
+                if omitted is not None:
+                    omitted[name] = [reset, count]
+                if omitted is None or count < 2:
                     continue
-                left = 0.0
-            else:
-                continue
+            left = 0.0
         elif omitted is not None:
             omitted.pop(name, None)
         last = recent[name] = [*same_week, [now, left, reset]][-5:]
-        at, left, reset = max(last, key=lambda reading: reading[1])
+        at, left, reset = max(last, key=lambda r: r[1])
         highest.append((name, left, reset, at))
     return highest
 
@@ -560,32 +541,21 @@ def sync_relay_move(bot, use, now):
             for computer in person.get("computers", {}).values():
                 computer["moved"] = False
         use["move"] = {"from": prev_url, "token": prev_token, "codes": list(bot["people"]), "final_read": [],
-                       "last": last_seen(use, bot), "started": now}
+                       "last": last_seen(use, bot)}
         use["last"] = {"time": max(0, int(now) - DAY // 2), "ids": [], "topics": {}}
         use["offered"] = [0, 0]
     use["relay"] = [base_url, token]
 
 
 def move_pending(use, bot, now):
-    """Codes whose counters may still report to the old relay during a move.
-
-    Avoids closing migration prematurely for members with counters that have been offline or lack
-    a recorded computer ID (all([]) == True bug), keeping them pending for up to MOVE_GRACE_DAYS
-    after release unless the owner ends the move early via /donemove.
-    """
+    """Codes whose counters may still report to the old relay during a move."""
     if not relay_released(bot, use):
         return list(bot["people"])
-    move = use.get("move") or {}
-    released_at = move.setdefault("released_at", now)
-    pending = []
-    for code in bot["people"]:
-        comps = active_computers(use, code, now)
-        if comps:
-            if not all(c.get("moved") for c in comps):
-                pending.append(code)
-        elif use.get("people", {}).get(code, {}).get("counter") and now - released_at < MOVE_GRACE_DAYS * DAY:
-            pending.append(code)
-    return pending
+    released_at = (use.get("move") or {}).setdefault("released_at", now)
+    grace = now - released_at < MOVE_GRACE_DAYS * DAY
+    return [code for code in bot["people"]
+            if (not all(c.get("moved") for c in comps) if (comps := active_computers(use, code, now))
+                else grace and use.get("people", {}).get(code, {}).get("counter"))]
 
 
 def move_codes(use, bot, now):
@@ -608,53 +578,37 @@ def ingest_messages(messages, last, bot, use, now, moved=False, polled_topics=No
             max_by_topic[topic] = max(max_by_topic.get(topic, 0), msg_time)
         if message["id"] in seen_msg_ids or topic not in bot["people"]:
             continue
-        if msg_time > cur["time"]:
-            cur["time"] = msg_time
+        cur["time"] = max(cur["time"], msg_time)
         cur["ids"].append(message["id"])
         seen_msg_ids.add(message["id"])
         try:
             report = json.loads(message["message"])
             if not isinstance(report, dict) or not isinstance(report.get("use"), list):
                 raise ValueError("not a counter report")
-            for field in ("computer", "system", "state"):
-                value = report.get(field)
-                if value is not None and not isinstance(value, str):
-                    raise ValueError(f"invalid {field}")
-            raw_version = report.get("version")
-            if raw_version is not None and not finite(raw_version, 0, 10 ** 12):
+            if any(report.get(k) is not None and not isinstance(report.get(k), str) for k in ("computer", "system", "state")):
+                raise ValueError("invalid metadata")
+            if report.get("version") is not None and not finite(report["version"], 0, 10 ** 12):
                 raise ValueError("invalid version")
             rows = []
             for entry in report["use"]:
-                if not isinstance(entry, list):
+                if (not isinstance(entry, list) or len(entry) < 6 or not isinstance(entry[1], str)
+                        or not finite(entry[0], -10 ** 7, 10 ** 7) or not all(finite(n) for n in entry[2:6])):
                     raise ValueError("invalid usage row")
-                minutes_ago, raw_model, *numbers = entry
-                if not isinstance(raw_model, str) or len(numbers) < 4:
-                    raise ValueError("invalid usage row")
-                if not finite(minutes_ago, -10 ** 7, 10 ** 7):
-                    raise ValueError("invalid minutes_ago")
-                ago = float(minutes_ago)
-                parsed = []
-                for number in numbers[:4]:
-                    if not finite(number):
-                        raise ValueError("invalid token count")
-                    parsed.append(min(10 ** 9, max(0, int(number))))
-                model = model_name(raw_model)
-                known = str(numbers[4])[:8] if len(numbers) > 4 and numbers[4] is not None else None
-                rows.append((ago, model, *parsed, known))
+                counts = [min(10 ** 9, max(0, int(n))) for n in entry[2:6]]
+                known = str(entry[6])[:8] if len(entry) > 6 and entry[6] is not None else None
+                rows.append((float(entry[0]), model_name(entry[1]), *counts, known))
             person = record(use, topic)
             note_computer(person, report, msg_time, moved=moved)
             person["counter"] = True
             seen_ids = {req[4] for req in person["requests"] if len(req) > 4 and req[4]}
             for ago, model, count, new, cached, output, known in rows:
-                if not (count or new or cached or output):
-                    continue
-                if known and known in seen_ids:
+                if not (count or new or cached or output) or (known and known in seen_ids):
                     continue  # A counter sends a row again if it didn't hear that it arrived.
                 size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
                 quota = quota_of(model)
                 when = msg_time - 60.0 * max(0.0, ago)
                 saved = use.get("quotas", {}).get(quota)
-                if saved and when < saved["since"]:
+                if saved and when < int(saved["since"]):
                     continue  # Never allow pre-reset work from a previous cycle into the current cycle.
                 counts = [count, new, cached, output]
                 person["requests"].append([when, quota, model, size, known, counts])
@@ -669,11 +623,9 @@ def ingest_messages(messages, last, bot, use, now, moved=False, polled_topics=No
         if topic not in bot["people"]:
             continue
         prev_t = cur["topics"].get(topic, last["time"])
-        if counts_by_topic.get(topic, 0) >= 500:
-            # Hit relay's 500-msg per-topic cap: advance only this topic to its own watermark so nothing is skipped.
-            cur["topics"][topic] = max(prev_t, max_by_topic[topic])
-        else:
-            cur["topics"][topic] = max(prev_t, max_by_topic.get(topic, 0), cur["time"])
+        # At the relay's 500-msg per-topic cap, advance only to this topic's own watermark so nothing is skipped.
+        cur["topics"][topic] = max(prev_t, max_by_topic[topic]) if counts_by_topic.get(topic, 0) >= 500 else max(
+            prev_t, max_by_topic.get(topic, 0), cur["time"])
     cur["topics"] = {t: v for t, v in cur["topics"].items() if t in bot["people"]}
     return cur
 
@@ -684,44 +636,42 @@ def poll_job(bot, use, now):
     if not bot["people"]:
         return None
     base_url, token = active_relay(bot)
-    main_topics = list(bot["people"])
-    old, old_topics = None, []
+    topics = list(bot["people"])
+    old = None
     if move := use.get("move"):
         move["codes"], move["final_read"] = move_codes(use, bot, now)
         if codes := [*move["codes"], *move["final_read"]]:
-            old_topics = codes
             old = (move["from"], codes, relay_since(move["last"], codes), move.get("token", ""))
-    return {"main": (base_url, main_topics, relay_since(last_seen(use, bot), main_topics), token),
-            "main_topics": main_topics, "old": old, "old_topics": old_topics}
+    return {"main": (base_url, topics, relay_since(last_seen(use, bot), topics), token), "old": old}
 
 
 def fetch_relays(job):
-    """Reads the relays outside use_lock: a list of messages for each, or None if it could not be read."""
+    """Reads the relays outside use_lock: (messages_or_None, topics) for each."""
     def poll(args):
+        if not args:
+            return [], []
         try:
-            return relay_poll(*args) if args else []
+            return relay_poll(*args), args[1]
         except OFFLINE:
-            return None
-    return job and {"main": poll(job["main"]), "main_topics": job["main_topics"],
-                    "old": poll(job["old"]), "old_topics": job["old_topics"]}
+            return None, args[1]
+    return job and {"main": poll(job["main"]), "old": poll(job["old"])}
 
 
 def apply_fetched(bot, use, fetched, now):
     if not fetched:
         return
-    if fetched["main"] is not None:
+    main_msgs, main_topics = fetched["main"]
+    if main_msgs is not None:
         if now - use.get("heard", now) > DAY / 2:
             use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
         use["heard"] = now
-        use["last"] = ingest_messages(fetched["main"], last_seen(use, bot), bot, use, now, moved=True,
-                                      polled_topics=fetched.get("main_topics"))
-    move = use.get("move")
-    if not move:
+        use["last"] = ingest_messages(main_msgs, last_seen(use, bot), bot, use, now, moved=True, polled_topics=main_topics)
+    if not (move := use.get("move")):
         return
     codes, final_read = move_codes(use, bot, now)
-    if fetched["old"] is not None:
-        move["last"] = ingest_messages(fetched["old"], move["last"], bot, use, now,
-                                       polled_topics=fetched.get("old_topics"))
+    old_msgs, old_topics = fetched["old"]
+    if old_msgs is not None and old_topics:
+        move["last"] = ingest_messages(old_msgs, move["last"], bot, use, now, polled_topics=old_topics)
         final_read = []  # Their last read is done.
     pending = move_pending(use, bot, now)
     move["codes"] = [c for c in codes if c in pending]
@@ -757,14 +707,11 @@ def quota_of(model):
 
 def note_computer(person, report, when, moved=False):
     """Remembers what a counter says about itself. Old ones say nothing."""
-    raw_name = report.get("computer")
+    raw_name, raw_state, raw_sys, raw_ver = (report.get(k) for k in ("computer", "state", "system", "version"))
     name = raw_name[:8] if isinstance(raw_name, str) else ""
-    raw_state = report.get("state")
     state = raw_state if isinstance(raw_state, str) and raw_state in PROBLEMS else "ok"
-    raw_system = report.get("system")
-    system = raw_system if isinstance(raw_system, str) and raw_system in ("Mac", "Windows", "Linux") else "computer"
-    raw_version = report.get("version")
-    version = int(raw_version) if finite(raw_version, 0, 10 ** 12) else 0
+    system = raw_sys if isinstance(raw_sys, str) and raw_sys in ("Mac", "Windows", "Linux") else "computer"
+    version = int(raw_ver) if finite(raw_ver, 0, 10 ** 12) else 0
     computers = person.setdefault("computers", {})
     before = computers.get(name, {})
     computers[name] = {
@@ -851,10 +798,8 @@ def reset_quota(use, name, start, left, reset, since, reason, back=False, at=Non
 def hold_reset(quota, reset, old_reset, now):
     """Holds a new reset_time up to RESET_RACE_GRACE while remaining_fraction has not refreshed."""
     pending = quota.get("pending_reset")
-    if not (isinstance(pending, list) and len(pending) >= 3 and abs(seconds(pending[1]) - seconds(reset)) < 3600):
+    if not (isinstance(pending, list) and len(pending) >= 4 and abs(seconds(pending[1]) - seconds(reset)) < 3600):
         pending = quota["pending_reset"] = [now, reset, old_reset <= now + RESET_RACE_GRACE, quota["low"]]
-    elif len(pending) == 3:
-        pending.append(quota["low"])
     return now - pending[0] < RESET_RACE_GRACE
 
 
@@ -1272,13 +1217,9 @@ def by_hand(use, bot):
 
 def relay_line(bot, use=None):
     base_url, token = active_relay(bot)
-    if token:
+    move = (use or {}).get("move")
+    if token or (move and move.get("from") and move["from"] != base_url) or "const RELAY = {" in cached_release().get("program", ""):
         return f"const RELAY = {json.dumps({'base': base_url, 'token': token})};"
-    move = (use or {}).get("move") if use is not None else None
-    prev_had_relay = "const RELAY = {" in cached_release().get("program", "")
-    if (move and move.get("from") and move["from"] != base_url) or prev_had_relay:
-        # Explicit rollback target so counters installed on an authenticated relay rewrite CONFIG.url back cleanly.
-        return f"const RELAY = {json.dumps({'base': base_url, 'token': ''})};"
     return "const RELAY = null;"
 
 
@@ -1402,7 +1343,7 @@ def read_plan(bot):
     return plan
 
 
-def write_plan_changes(bot, changes):
+def write_plan(bot, changes):
     """Applies one or more plan edits atomically in a single file replacement."""
     file = Path(bot["plan"])
     lines = file.read_text(encoding="utf-8").splitlines()
@@ -1410,11 +1351,6 @@ def write_plan_changes(bot, changes):
         at = next((i for i, line in enumerate(lines) if (plan_line(line)[0] or "").lower() == name.lower()), len(lines))
         lines[at:at + 1] = [f"- {name}: {number}"] if number else []
     write_atomic(file, "\n".join(lines) + "\n")
-
-
-def write_plan(bot, name, number):
-    """Changes one line of the plan file atomically. Without Pros, the line goes away."""
-    write_plan_changes(bot, {name: number})
 
 
 def follow_plan(bot):
@@ -1461,7 +1397,7 @@ def change_plan(bot, changes):
         total = sum({**plan, **changes}.values())
         if total > PROS:
             return f"That doesn't fit, so I changed nothing. It would give out {total} Pros, but there are only {PROS}."
-        write_plan_changes(bot, changes)
+        write_plan(bot, changes)
         new = follow_plan(bot)
         # After this, the old link and counter of someone who was taken out stop working too.
         gone = [name.lower() for name, number in changes.items() if not number]
@@ -1509,26 +1445,28 @@ def start_plan(bot):
 
 def watch_plan():
     """Follows changes in the plan file, and tells the owner."""
-    bot = load(BOT)
-    before = copy.deepcopy(bot)
-    file, new = Path(bot["plan"]), []
-    try:
-        start_plan(bot)
-        found = file.stat()
-        if time.time() - found.st_mtime < 20 or not found.st_size:
-            return  # Someone may still be writing.
-        new = follow_plan(bot)
-        now = file.stat()
-        if (now.st_mtime, now.st_size) != (found.st_mtime, found.st_size):
-            return  # Someone has just written, so it can have been half there.
-        news = "The plan file has changed.\n\n" + overview(bot) if bot["people"] != before["people"] else ""
-    except (OSError, ValueError) as error:
-        bot["problem"] = str(error)
-        news = f"I still use the old plan, because of a problem in {file}:\n{error}" if bot["problem"] != before["problem"] else ""
-    if bot != before and (not news or send(bot, bot["owner"], news)):
-        save(BOT, bot)
-        if new:
-            post_join_button(bot, new)
+    with changing:
+        bot = load(BOT)
+        before = copy.deepcopy(bot)
+        file, new = Path(bot["plan"]), []
+        try:
+            start_plan(bot)
+            found = file.stat()
+            if time.time() - found.st_mtime < 20 or not found.st_size:
+                return  # Someone may still be writing.
+            new = follow_plan(bot)
+            now = file.stat()
+            if (now.st_mtime, now.st_size) != (found.st_mtime, found.st_size):
+                return  # Someone has just written, so it can have been half there.
+            news = "The plan file has changed.\n\n" + overview(bot) if bot["people"] != before["people"] else ""
+        except (OSError, ValueError) as error:
+            bot["problem"] = str(error)
+            news = f"I still use the old plan, because of a problem in {file}:\n{error}" if bot["problem"] != before["problem"] else ""
+        changed = bot != before and (not news or send(bot, bot["owner"], news))
+        if changed:
+            save(BOT, bot)
+    if changed and new:
+        post_join_button(bot, new)
 
 
 # ---------------------------------------------------------------------- Bot
@@ -1545,7 +1483,7 @@ def post(url, data, kind, wait=30, headers=None):
         return json.load(response)
 
 
-changing = threading.RLock()  # Serializes bot.json mutations without blocking long /reset or release network I/O.
+changing = threading.RLock()  # Serializes bot.json mutations without blocking network I/O.
 
 
 def serve():
@@ -1554,15 +1492,13 @@ def serve():
     offset, last_problem = 0, None
     while True:
         try:
-            with changing:
-                watch_plan()
+            watch_plan()
             updates = telegram(load(BOT)["token"], "getUpdates", wait=70, offset=offset, timeout=50,
                                allowed_updates=["message", "my_chat_member", "callback_query"])
             for update in updates:
                 offset = update["update_id"] + 1
                 if "my_chat_member" in update:
-                    with changing:
-                        member(update["my_chat_member"])
+                    member(update["my_chat_member"])
                 elif "callback_query" in update:
                     press(update["callback_query"])
                 elif "message" in update:
@@ -1596,36 +1532,46 @@ def log(error, last_problem):
     return problem
 
 
+def greet_group(bot, chat_id):
+    send(bot, chat_id, f"Hello! Send /usage to see what is left in the family plan, or mention @{bot['username']} "
+                       "to ask me anything. Make me an admin if you want me to read recent group messages as context "
+                       "when mentioned.")
+
+
 def member(change):
     """The bot was added to a group, removed from it, or made an admin. It only works in groups that the owner chose."""
-    bot, chat = load(BOT), change["chat"]
-    status = change["new_chat_member"]["status"]
-    inside = status in ("member", "administrator")
+    chat, status = change["chat"], change["new_chat_member"]["status"]
     if chat["type"] not in ("group", "supergroup"):
         return
-    group = str(chat["id"])
-    if inside and change["from"]["id"] == bot["owner"]:
-        join_group(bot, chat)
-    elif not inside and group in bot["groups"]:
-        del bot["groups"][group]
-        take_group_context(group)
-    reads = bot["reads"]
-    if status != "administrator" or group not in bot["groups"]:
-        bot["reads"] = [other for other in reads if other != group]
-    elif group not in reads:
-        reads.append(group)
-    save(BOT, bot)
+    inside, group, greet = status in ("member", "administrator"), str(chat["id"]), False
+    with changing:
+        bot = load(BOT)
+        if inside and change["from"]["id"] == bot["owner"] and group not in bot["groups"]:
+            bot["groups"][group] = chat.get("title", "")
+            greet = True
+        elif not inside and group in bot["groups"]:
+            del bot["groups"][group]
+            take_group_context(group)
+        reads = bot["reads"]
+        if status != "administrator" or group not in bot["groups"]:
+            bot["reads"] = [other for other in reads if other != group]
+        elif group not in reads:
+            reads.append(group)
+        save(BOT, bot)
+    if greet:
+        greet_group(bot, chat["id"])
 
 
 def join_group(bot, chat):
+    group = str(chat["id"])
     with changing:
-        if str(chat["id"]) in bot["groups"]:
+        latest = load(BOT)
+        if group in latest["groups"]:
+            bot["groups"][group] = latest["groups"][group]
             return
-        bot["groups"][str(chat["id"])] = chat.get("title", "")
-        save(BOT, bot)
-    send(bot, chat["id"], f"Hello! Send /usage to see what is left in the family plan, or mention @{bot['username']} "
-                          "to ask me anything. Make me an admin if you want me to read recent group messages as context "
-                          "when mentioned.")
+        latest["groups"][group] = bot["groups"][group] = chat.get("title", "")
+        save(BOT, latest)
+    greet_group(bot, chat["id"])
 
 
 def answer(message):
@@ -1658,7 +1604,7 @@ def answer_person(bot, message, text):
                 say(bot, chat, f"This link is for {person['name']}, so send it to them. To join yourself, "
                                f"open https://t.me/{bot['username']}?start=join and choose your name.")
             else:
-                join(bot, chat, new)
+                join(chat, new)
             return
     if text == "/start join" and not code:
         offer_names(bot, chat)
@@ -1676,15 +1622,20 @@ def answer_person(bot, message, text):
     # Strangers get no answer.
 
 
-def join(bot, chat, code):
+def join(chat, code):
     with changing:
         bot = load(BOT)
-        person = bot["people"][code]
+        if any(p["chat"] == chat for p in bot["people"].values()):
+            return bot, None, True
+        person = bot["people"].get(code)
+        if not person or not person["invite"]:
+            return bot, None, False
         person.update(chat=chat, invite="")
         save(BOT, bot)
     say(bot, chat, share_text(load(USE), code, person) + "\n\nYou can also ask me anything here. The AI of the "
                                                          "plan's owner answers, and the chat is kept on their computer.")
     send_counter(bot, chat, code)
+    return bot, person, False
 
 
 def offer_names(bot, chat):
@@ -1708,26 +1659,25 @@ def press(query):
     except OFFLINE:
         pass  # The tap is old, because the bot was off. It still counts.
     if not data.startswith("release "):
-        with changing:
-            choose_name(load(BOT), sender, data)
+        choose_name(bot, sender, data)
     elif sender["id"] == bot["owner"] and len(data.split()) > 1:
         say(bot, bot["owner"], release(bot, data.split()[1]))
 
 
 def choose_name(bot, sender, key):
-    code = next((c for c, person in bot["people"].items() if person["invite"] and name_key(c) == key), None)
-    joined = any(person["chat"] == sender["id"] for person in bot["people"].values())
-    if joined or not in_group(bot, sender["id"]):
+    user = sender["id"]
+    if any(p["chat"] == user for p in bot["people"].values()) or not in_group(bot, user):
         return
-    if not code:
-        offer_names(bot, sender["id"])  # Someone else was faster, or the plan has changed.
+    code = next((c for c, p in load(BOT)["people"].items() if p["invite"] and name_key(c) == key), None)
+    bot, person, joined = join(user, code) if code else (load(BOT), None, False)
+    if not person:
+        if not joined:
+            offer_names(bot, user)  # Someone else was faster, or the plan has changed.
         return
-    join(bot, sender["id"], code)
-    if sender["id"] != bot["owner"]:
-        name = bot["people"][code]["name"]
-        user = f" (@{sender['username']})" if sender.get("username") else ""
-        send(bot, bot["owner"], f"{sender.get('first_name', 'Someone')}{user} has joined as {name}. "
-                                f"If that is the wrong person, send /remove {name} and then add {name} again.")
+    if user != bot["owner"]:
+        handle = f" (@{sender['username']})" if sender.get("username") else ""
+        send(bot, bot["owner"], f"{sender.get('first_name', 'Someone')}{handle} has joined as {person['name']}. "
+                                f"If that is the wrong person, send /remove {person['name']} and then add {person['name']} again.")
 
 
 def name_key(code):
@@ -1754,11 +1704,9 @@ def mention_pattern(username):
 def entity_slice(text, entity):
     """Slices text using Telegram's UTF-16 code unit offset and length."""
     offset, length = entity.get("offset"), entity.get("length")
-    if not isinstance(offset, int) or not isinstance(length, int) or offset < 0 or length <= 0:
+    if not (isinstance(offset, int) and isinstance(length, int) and offset >= 0 and length > 0):
         return ""
-    raw = text.encode("utf-16-le")
-    start, end = offset * 2, (offset + length) * 2
-    return raw[start:end].decode("utf-16-le", errors="ignore")
+    return text.encode("utf-16-le")[offset * 2:(offset + length) * 2].decode("utf-16-le", errors="ignore")
 
 
 def mentions_bot(bot, message):
@@ -1768,29 +1716,21 @@ def mentions_bot(bot, message):
         return False
     target = "@" + bot["username"].lower()
     if key in message:
-        for entity in message.get(key) or ():
-            kind = entity.get("type")
-            if kind == "mention" and entity_slice(raw, entity).lower() == target:
-                return True
-            if kind == "text_mention" and entity.get("user", {}).get("id") == bot["id"]:
-                return True
-        return False
+        return any((e.get("type") == "mention" and entity_slice(raw, e).lower() == target)
+                   or (e.get("type") == "text_mention" and (e.get("user") or {}).get("id") == bot["id"])
+                   for e in message.get(key) or ())
     return bool(mention_pattern(bot["username"]).search(raw))
 
 
 def reply_context_of(bot, message):
     """Returns (sender_label, snippet) for the message being replied to, if it has text or a caption."""
     reply = message.get("reply_to_message")
-    if not isinstance(reply, dict):
-        return None
-    snippet = clip_context(reply.get("text") or reply.get("caption") or "")
+    snippet = clip_context(reply.get("text") or reply.get("caption") or "") if isinstance(reply, dict) else ""
     if not snippet:
         return None
-    sender_info = reply.get("from") or {}
-    sender = "you (the bot)" if sender_info.get("id") == bot["id"] else clean_name(sender_info.get("first_name"))
-    if "forward_origin" in reply:
-        sender += " (forwarded)"
-    return sender, snippet
+    who = reply.get("from") or {}
+    sender = "you (the bot)" if who.get("id") == bot["id"] else clean_name(who.get("first_name"))
+    return sender + (" (forwarded)" if "forward_origin" in reply else ""), snippet
 
 
 def answer_group(bot, message, text):
@@ -1836,10 +1776,10 @@ def answer_group(bot, message, text):
     elif command in ("/usage", "/start"):
         say(bot, chat["id"], "\n\n".join(lines), message["message_id"])
     elif command == "/join" and sender == bot["owner"]:
-        if not waiting(bot):
-            say(bot, chat["id"], "Everyone in the family plan has joined already.", message["message_id"])
+        if names := waiting(bot):
+            post_join_button(bot, names)
         else:
-            post_join_button(bot, waiting(bot))
+            say(bot, chat["id"], "Everyone in the family plan has joined already.", message["message_id"])
     elif command in ("/add", "/remove") and sender == bot["owner"]:
         say(bot, chat["id"], owner_command(bot, text), message["message_id"])
     else:
@@ -1899,8 +1839,7 @@ RESET_TARGETS = {
 
 def manual_reset(bot, target=""):
     """Owner-only /reset command: hard-resets one or both weekly quotas to current live remaining_fraction."""
-    names = RESET_TARGETS.get(target.strip().lower())
-    if not names:
+    if not (names := RESET_TARGETS.get(target.strip().lower())):
         return "Write /reset, /reset gemini, or /reset claude."
     live = {name: (left, reset) for name, left, reset in try_quota() if left is not None}
     now, reset_names = time.time(), []
@@ -1908,12 +1847,10 @@ def manual_reset(bot, target=""):
         use = load(USE)
         quotas, told, recent = use.setdefault("quotas", {}), use.setdefault("plan", {}), use.setdefault("recent", {})
         for name in names:
-            if name in live:
-                left, reset = live[name]
-            elif name in quotas:
-                left, reset = quotas[name]["left"], quotas[name]["reset"]
-            else:
+            pair = live.get(name) or ((quotas[name]["left"], quotas[name]["reset"]) if name in quotas else None)
+            if not pair:
                 continue
+            left, reset = pair
             recent[name] = [[now, left, reset]]
             use.get("omitted", {}).pop(name, None)
             reset_quota(use, name, left, left, reset, now, "manual_reset", at=now)
@@ -1921,10 +1858,9 @@ def manual_reset(bot, target=""):
             reset_names.append(name)
         if not reset_names:
             return "No quota readings yet. Try again in a few minutes."
-        jobs = pause_jobs(use, bot)
+        jobs, summary = pause_jobs(use, bot), "\n\n".join(who_used_what(use, bot["people"]))
         save(USE, use)
         write_usage_file(bot, use)
-        summary = "\n\n".join(who_used_what(use, bot["people"]))
     post_pauses(jobs, wait=5)
     return f"Reset {', '.join(reset_names)} to the current quota.\n\n{summary}"
 
@@ -1995,27 +1931,20 @@ def audit_text(use, people):
 
 def move_line(use, people):
     """Shows relay migration progress while active computers are moving to the new relay."""
-    move = use.get("move")
-    if not move:
+    if not (move := use.get("move")):
         return ""
-    now = time.time()
-    total, moved, left_behind = 0, 0, []
+    now, items = time.time(), []
     for code, person in people.items():
-        active = active_computers(use, code, now)
-        for computer in active:
-            total += 1
-            if computer.get("moved"):
-                moved += 1
-            else:
-                left_behind.append(f"{person['name']}'s {computer['system']}")
-        if not active and use.get("people", {}).get(code, {}).get("counter") and code in move["codes"]:
-            total += 1
-            left_behind.append(person["name"])
-    if not total:
+        if active := active_computers(use, code, now):
+            items += [(bool(c.get("moved")), f"{person['name']}'s {c['system']}") for c in active]
+        elif use.get("people", {}).get(code, {}).get("counter") and code in move["codes"]:
+            items.append((False, person["name"]))
+    if not items:
         return ""
-    line = f"Moving to the new relay: {moved} of {total} computers moved"
-    tail = f" ({', '.join(left_behind)} not yet)." if left_behind else "."
-    return line + tail + " Send /donemove to stop polling the old relay early."
+    moved = sum(done for done, _ in items)
+    left = [label for done, label in items if not done]
+    tail = f" ({', '.join(left)} not yet)." if left else "."
+    return f"Moving to the new relay: {moved} of {len(items)} computers moved{tail} Send /donemove to stop polling the old relay early."
 
 
 def overview(bot, links=True, use=None):
@@ -2075,9 +2004,9 @@ def send_counter(bot, chat, code):
         f"2. On a Mac, open Terminal, paste this line and press Return:\n<pre>{html.escape(MAC_LINE)}</pre>\n"
         f"On Windows, open PowerShell, paste this line and press Enter:\n<pre>{html.escape(WINDOWS_LINE)}</pre>\n"
         "3. When it says Done, restart Antigravity (you can then delete the copy in Downloads). A Mac also says that software "
-        "from Google can run in the background — that is the counter.\n\n"
-        f"To remove it later: on Mac run <code>{html.escape(MAC_REMOVE)}</code>, or on Windows run "
-        "<code>&amp; \"$HOME\\.family-counter\\run.cmd\" remove</code> in PowerShell.\n\nSend /counter to get this again."))
+        "from Google can run in the background. That is the counter.\n\n"
+        "To remove it later: run <code>~/.family-counter/run remove</code> in Terminal on a Mac, or "
+        "<code>&amp; \"$HOME\\.family-counter\\run.cmd\" remove</code> in PowerShell on Windows.\n\nSend /counter to get this again."))
 
 
 # Antigravity has Node.js inside, so these lines use that. Telegram may save in a folder inside Downloads.
@@ -2091,14 +2020,6 @@ MAC_LINE = (
     "elif [ -z \"$a\" ]; then echo 'Install Antigravity or Node.js first.'; "
     "else ELECTRON_RUN_AS_NODE=1 \"$a\" \"$f\"; fi"
 )
-MAC_REMOVE = (
-    "a=\"$(find /Applications ~/Applications -maxdepth 4 \\( -path '*/Antigravity*.app/Contents/MacOS/Antigravity' "
-    "-o -path '*/Antigravity*.app/Contents/MacOS/Electron' \\) -type f 2>/dev/null | head -1)\"; "
-    "[ -n \"$a\" ] || a=\"$(find /Applications ~/Applications -maxdepth 4 -path '*/Antigravity*.app/Contents/MacOS/*' -type f -perm -100 2>/dev/null | head -1)\"; "
-    "[ -n \"$a\" ] || a=\"$(command -v node 2>/dev/null)\"; "
-    "if [ -z \"$a\" ]; then echo 'Install Antigravity or Node.js first.'; "
-    "else ELECTRON_RUN_AS_NODE=1 \"$a\" ~/.family-counter/family-counter.js remove; fi"
-)
 WINDOWS_LINE = (
     "$d = try { (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path } catch {}; "
     "if (!$d) { $d = \"$HOME\\Downloads\" }; "  # Works when Downloads is on another drive, and over SSH.
@@ -2111,7 +2032,8 @@ WINDOWS_LINE = (
     "\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | select -f 1).FullName }; "
     "if (!$a) { $a = (gcm node -ea 0).Source }; "
     "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$a) { 'Install Antigravity or Node.js first.' } "
-    "else { $env:ELECTRON_RUN_AS_NODE=1; & $a $f 2>&1 | Out-Host; ri env:ELECTRON_RUN_AS_NODE }"
+    "else { try { $env:ELECTRON_RUN_AS_NODE=1; & { $ErrorActionPreference='Continue'; & $a $f 2>&1 | Out-Host } } "
+    "finally { ri env:ELECTRON_RUN_AS_NODE -ea 0 } }"
 )
 
 
@@ -2198,12 +2120,8 @@ def keep_asking():
             # The owner sees their own chat and the groups in Hermes, but not the private chats of others.
             title = f"Telegram: {clean_name(chat['title']) if (chat.get('title') or '').strip() else name}"
             hidden = chat["type"] == "private" and chat["id"] != bot["owner"]
-            if text:
-                body = text
-            elif quoted or recent:
-                body = "(mentioned you without extra text; respond helpfully based on the quoted message or recent group messages below)"
-            else:
-                body = "Hello"
+            body = (text or ("(mentioned you without extra text; respond helpfully based on the quoted message or recent group messages below)"
+                             if quoted or recent else "Hello"))
             parts = [f"Telegram message from {name}:\n{body}"]
             if quoted:
                 parts.append(f"[Replying to {quoted[0]}: {quoted[1]}]")
@@ -2305,12 +2223,13 @@ def agent_reply(chat, title, hidden, prompt, tools=False):
     hermes = [find_command("hermes", HERMES / "bin/hermes"), "-p", PROFILE]
     chats, today = load(CHATS), time.strftime("%Y-%m-%d")
     days = chats.setdefault("days", {})
+
+    def rename(session_id, name):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([*hermes, "sessions", "rename", session_id, name], capture_output=True, timeout=30)
+
     if chat.startswith("-") and chat in chats and days.get(chat) != today:
-        try:
-            subprocess.run([*hermes, "sessions", "rename", chats.pop(chat), f"{title}, until {days.get(chat, today)}"],
-                           capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        rename(chats.pop(chat), f"{title}, until {days.get(chat, today)}")
     days[chat] = today
     # Hermes shows "gui" chats in its app. "-t no_mcp" turns every tool off, for as long as the chat exists.
     new = ["--source", "tool" if hidden else "gui", *([] if tools else ["-t", "no_mcp"])]
@@ -2324,11 +2243,8 @@ def agent_reply(chat, title, hidden, prompt, tools=False):
             continue  # The owner may have deleted that chat in Hermes, so start a new one.
         if session:
             save(CHATS, {**chats, chat: session.group(1)})
-        if session and flags is new:
-            try:
-                subprocess.run([*hermes, "sessions", "rename", session.group(1), title], capture_output=True, timeout=30)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if flags is new:
+                rename(session.group(1), title)
         return reply
     raise RuntimeError("The agent did not answer")
 
@@ -2377,20 +2293,8 @@ def claim_relay(url):
 
 
 def ensure_update_key():
-    if KEY.exists() and KEY.stat().st_size > 0:
-        return
-    ensure_private_dir(FOLDER)
-    pem = openssl("genrsa", "3072")
-    fd, temp = tempfile.mkstemp(dir=FOLDER, prefix=KEY.name + ".", suffix=".new")  # Mode 0600.
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(pem)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, KEY)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
+    if not KEY.exists() or not KEY.stat().st_size:
+        write_atomic(KEY, openssl("genrsa", "3072").decode())
 
 
 def preflight_warnings():
@@ -2399,18 +2303,13 @@ def preflight_warnings():
         try:
             find_command(name, place)
         except RuntimeError:
-            warnings.append(f"Warning: could not find `{name}` on PATH or standard Homebrew/local paths.")
+            warnings.append(f"Note: could not find {name} yet.")
     soul = HERMES / "profiles" / PROFILE / "SOUL.md"
-    if not soul.exists():
-        warnings.append(f"Warning: {soul} does not exist yet (copy agent/SOUL.md and replace OWNER, PLAN_FILE, USAGE_FILE).")
-    else:
-        try:
-            text = soul.read_text(encoding="utf-8")
-            left = [token for token in ("OWNER", "PLAN_FILE", "USAGE_FILE") if re.search(rf"\b{token}\b", text)]
-            if left:
-                warnings.append(f"Warning: {soul} still contains placeholder(s): {', '.join(left)}.")
-        except OSError:
-            pass
+    text = cached(soul)
+    if text is None:
+        warnings.append(f"Note: {soul} is missing (copy agent/SOUL.md there and fill in OWNER, PLAN_FILE and USAGE_FILE).")
+    elif left := [t for t in ("OWNER", "PLAN_FILE", "USAGE_FILE") if re.search(rf"\b{t}\b", text)]:
+        warnings.append(f"Note: {soul} still has placeholder words: {', '.join(left)}.")
     return warnings
 
 
@@ -2532,25 +2431,14 @@ return ""
 def stable_python():
     """Avoids versioned Homebrew Cellar/opt Python paths that break the LaunchAgent on `brew upgrade`."""
     exe = Path(sys.executable)
-    if "/Cellar/" not in str(exe) and "/opt/python@" not in str(exe):
-        return str(exe)
-    try:
-        target = os.path.realpath(exe)
-        for base in ("/opt/homebrew/bin", "/usr/local/bin"):
-            for name in ("python3", f"python{sys.version_info.major}.{sys.version_info.minor}"):
-                cand = Path(base) / name
-                if cand.exists() and os.path.realpath(cand) == target:
-                    return str(cand)
-    except OSError:
-        pass
+    if "/Cellar/" in str(exe) or "/opt/python@" in str(exe):
+        with contextlib.suppress(OSError):
+            target = exe.resolve()
+            for base in ("/opt/homebrew/bin", "/usr/local/bin"):
+                for name in ("python3", f"python{sys.version_info.major}.{sys.version_info.minor}"):
+                    if (cand := Path(base) / name).exists() and cand.resolve() == target:
+                        return str(cand)
     return str(exe)
-
-
-def service_path():
-    home = Path.home()
-    entries = [str(home / ".local/bin"), str(home / ".gemini/bin"), str(HERMES / "bin"),
-               "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    return os.pathsep.join(dict.fromkeys(entries))
 
 
 def start_service():
@@ -2559,12 +2447,17 @@ def start_service():
     if sys.platform != "darwin" or "FAMILY_LIMIT_TELEGRAM" in os.environ:
         print("Keep this running to answer the family: " + " ".join(command))
         return
-    plist = Path.home() / "Library/LaunchAgents" / f"{SERVICE}.plist"
+    home = Path.home()
+    path_env = os.pathsep.join(dict.fromkeys([
+        str(home / ".local/bin"), str(home / ".gemini/bin"), str(HERMES / "bin"),
+        "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+    ]))
+    plist = home / "Library/LaunchAgents" / f"{SERVICE}.plist"
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": SERVICE,
         "ProgramArguments": command,
-        "EnvironmentVariables": {"PATH": service_path()},
+        "EnvironmentVariables": {"PATH": path_env},
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": str(LOG),

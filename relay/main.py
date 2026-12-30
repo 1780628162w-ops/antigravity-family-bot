@@ -35,7 +35,7 @@ NS = 1_000_000_000
 RETENTION_SECONDS = 12 * 3600
 MAX_BODY_BYTES = 4096
 MAX_TOPICS = 30
-MAX_POSTS_PER_TOPIC_DAY = 5000  # Server-side guard to protect Starter Tier free-tier write quotas.
+MAX_POSTS_PER_TOPIC_DAY = 5000  # Protects Starter Tier free write quota from a runaway client.
 SOCKET_TIMEOUT = 30
 TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TOKEN_RE = re.compile(r"[!-~]{8,256}")  # Printable ASCII without spaces.
@@ -48,9 +48,7 @@ def sha256_hex(text: str) -> str:
 
 
 def valid_topic(topic: str) -> bool:
-    if topic in RESERVED_TOPICS or (topic.startswith("__") and topic.endswith("__")):
-        return False
-    return bool(TOPIC_RE.fullmatch(topic))
+    return bool(TOPIC_RE.fullmatch(topic)) and topic not in RESERVED_TOPICS and not (topic.startswith("__") and topic.endswith("__"))
 
 
 def public(m: dict) -> dict:
@@ -66,8 +64,8 @@ class Store:
         self._retention = retention
         self._max_posts_per_topic_day = max_posts_per_topic_day
         self._lock = threading.Lock()
-        self._rate_lock = threading.Lock()
-        self._post_counts: dict[tuple[int, str], int] = {}
+        self._rate_day = -1
+        self._post_counts: dict[str, int] = {}
         self._last_ns = 0
 
     def is_claimed(self) -> bool:
@@ -83,14 +81,13 @@ class Store:
         if self._max_posts_per_topic_day <= 0:
             return True
         day = int(self.clock() // 86400)
-        key = (day, topic)
-        with self._rate_lock:
-            if len(self._post_counts) > 500:
-                self._post_counts = {k: v for k, v in self._post_counts.items() if k[0] == day}
-            used = self._post_counts.get(key, 0)
+        with self._lock:
+            if day != self._rate_day:
+                self._rate_day, self._post_counts = day, {}
+            used = self._post_counts.get(topic, 0)
             if used >= self._max_posts_per_topic_day:
                 return False
-            self._post_counts[key] = used + 1
+            self._post_counts[topic] = used + 1
             return True
 
     def _record(self, topic: str, message: str) -> dict:
@@ -146,10 +143,10 @@ class MemoryStore(Store):
 
 
 class FirestoreStore(Store):
-    """Firestore Enterprise store for Cloud Run: primary-key __name__ range scans + opportunistic 12h expiry cleanup."""
+    """Firestore Enterprise store: primary-key __name__ range scans + bounded 12h expiry cleanup."""
 
     HASH_TTL = 30  # Seconds. Deleting relay/config (the README's reset) takes effect within this, without a redeploy.
-    CLEANUP_INTERVAL = 3600  # Seconds between expired-doc sweeps per topic (Starter Tier has no free Managed TTL).
+    CLEANUP_INTERVAL = 3600  # Starter Tier has no free Managed TTL, so each active topic sweeps expired docs hourly.
     CLEANUP_BATCH = 50
 
     def __init__(self, firestore, database: str = "family-relay-db", prefix: str = "",
@@ -161,10 +158,9 @@ class FirestoreStore(Store):
         self._client = firestore.Client(database=database)
         self._prefix = prefix
         self._auth_lock = threading.Lock()
-        self._cleanup_lock = threading.Lock()
         self._cleanup_interval = cleanup_interval
         self._cleanup_batch = cleanup_batch
-        self._cleaned_at: dict[str, float] = {}
+        self._next_cleanup: dict[str, float] = {}
         self._hash: str | None = None
         self._hash_at = -float("inf")
 
@@ -174,8 +170,15 @@ class FirestoreStore(Store):
     def _messages(self, topic: str):
         return self._client.collection(f"{self._prefix}topics").document(topic).collection("messages")
 
+    def _stream_by_id(self, topic: str, op: str, cutoff_ns: int, limit: int, desc: bool = False):
+        # Primary-key (__name__) scans use the built-in key index in Firestore Enterprise (zero custom indexes).
+        col = self._messages(topic)
+        return (col.where(filter=self._fs.FieldFilter("__name__", op, col.document(f"{cutoff_ns:020d}_")))
+                .order_by("__name__", direction="DESCENDING" if desc else "ASCENDING")
+                .limit(limit).stream())
+
     def _saved_hash(self) -> str | None:
-        # A TTL-only cache under its own lock: wrong tokens never cost a read, and refresh never blocks publish().
+        # Separate lock so the 30s auth refresh never blocks publish(), and wrong tokens never cost a read.
         with self._auth_lock:
             if time.monotonic() - self._hash_at > self.HASH_TTL:
                 snap = self._config().get()
@@ -184,6 +187,8 @@ class FirestoreStore(Store):
             return self._hash
 
     def claim(self, new_hash: str) -> bool:
+        if self.is_claimed():
+            return False
         ref = self._config()
 
         @self._fs.transactional
@@ -203,31 +208,25 @@ class FirestoreStore(Store):
     def _maybe_cleanup(self, topic: str):
         if self._cleanup_batch <= 0:
             return
-        now_mono = time.monotonic()
-        with self._cleanup_lock:
-            if len(self._cleaned_at) > 500:
-                self._cleaned_at = {t: ts for t, ts in self._cleaned_at.items() if now_mono - ts < self._cleanup_interval}
-            if now_mono - self._cleaned_at.get(topic, -float("inf")) < self._cleanup_interval:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._next_cleanup) > 500:
+                self._next_cleanup = {t: due for t, due in self._next_cleanup.items() if due > now}
+            if now < self._next_cleanup.get(topic, 0.0):
                 return
-            self._cleaned_at[topic] = now_mono
+            self._next_cleanup[topic] = now + self._cleanup_interval
         try:
-            col = self._messages(topic)
-            expire_ref = col.document(f"{self._cutoff_ns():020d}_")
-            expired = list(col.where(filter=self._fs.FieldFilter("__name__", "<", expire_ref))
-                           .order_by("__name__", direction="ASCENDING")
-                           .limit(self._cleanup_batch).stream())
-            if expired:
+            if expired := list(self._stream_by_id(topic, "<", self._cutoff_ns(), self._cleanup_batch)):
                 batch = self._client.batch()
                 for snap in expired:
                     batch.delete(snap.reference)
                 batch.commit()
                 if len(expired) >= self._cleanup_batch:
-                    with self._cleanup_lock:
-                        # More expired docs may remain; allow another bounded sweep soon instead of waiting an hour.
-                        self._cleaned_at[topic] = now_mono - max(0.0, self._cleanup_interval - 60.0)
+                    with self._lock:
+                        self._next_cleanup[topic] = now + min(60.0, self._cleanup_interval)
         except Exception:
-            with self._cleanup_lock:
-                self._cleaned_at.pop(topic, None)
+            with self._lock:
+                self._next_cleanup.pop(topic, None)
 
     def publish(self, topic: str, message: str) -> dict:
         with self._lock:
@@ -239,15 +238,10 @@ class FirestoreStore(Store):
 
     def poll(self, topics: list[str], since_sec: int | None) -> list[dict]:
         latest = since_sec is None
-        cutoff_id = f"{self._cutoff_ns(since_sec or 0):020d}_"
+        cutoff_ns = self._cutoff_ns(since_sec or 0)
         rows = []
         for topic in topics:
-            col = self._messages(topic)
-            # Primary-key (__name__) range scan: indexed automatically in Firestore Enterprise with zero custom indexes.
-            query = (col.where(filter=self._fs.FieldFilter("__name__", ">=", col.document(cutoff_id)))
-                     .order_by("__name__", direction="DESCENDING" if latest else "ASCENDING")
-                     .limit(1 if latest else 500))
-            rows += [snap.to_dict() for snap in query.stream()]
+            rows += [snap.to_dict() for snap in self._stream_by_id(topic, ">=", cutoff_ns, 1 if latest else 500, desc=latest)]
             self._maybe_cleanup(topic)
         return [public(m) for m in sorted(rows, key=lambda m: m["time_ns"])]
 
@@ -259,13 +253,24 @@ class RelayHandler(BaseHTTPRequestHandler):
         super().setup()
         self.request.settimeout(self.server.socket_timeout)
 
-    def do_GET(self):
+    def _run(self, fn):
         try:
-            self._handle_get()
+            fn()
         except ConnectionError:
             pass
         except Exception as exc:
-            self._storage_error(exc)
+            # Never log str(exc) or tracebacks: Firestore errors embed secret topic paths.
+            print(f"relay error: {type(exc).__name__}", file=sys.stderr, flush=True)
+            try:
+                self._json(503, {"error": "storage_unavailable"})
+            except OSError:
+                pass
+
+    def do_GET(self):
+        self._run(self._handle_get)
+
+    def do_POST(self):
+        self._run(self._handle_post)
 
     def _handle_get(self):
         url = urllib.parse.urlsplit(self.path)
@@ -292,14 +297,6 @@ class RelayHandler(BaseHTTPRequestHandler):
         rows = self.server.store.poll(list(dict.fromkeys(topics)), since_sec)
         self._send(200, "".join(json.dumps(m, separators=(",", ":")) + "\n" for m in rows),
                    "application/x-ndjson; charset=utf-8")
-
-    def do_POST(self):
-        try:
-            self._handle_post()
-        except ConnectionError:
-            pass
-        except Exception as exc:
-            self._storage_error(exc)
 
     def _handle_post(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -337,7 +334,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self._json(503, {"error": "claim_disabled"})
         if secret and not (isinstance(given, str) and hmac.compare_digest(given.encode(), secret.encode())):
             return self._json(401, {"error": "bad_claim_secret"})
-        if self.server.store.is_claimed() or not self.server.store.claim(sha256_hex(token)):
+        if not self.server.store.claim(sha256_hex(token)):
             return self._json(409, {"error": "already_claimed"})
         self._json(200, {"ok": True, "status": "claimed"})
 
@@ -355,26 +352,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self._json(411, {"error": "length_required"})
         if not size.isdecimal():
             return self._json(400, {"error": "invalid_length"})
-        expected = int(size)
-        if expected > MAX_BODY_BYTES:
+        if (expected := int(size)) > MAX_BODY_BYTES:
             return self._json(413, {"error": "payload_too_large"})
-        chunks, remaining = [], expected
-        while remaining > 0:
-            part = self.rfile.read(remaining)
-            if not part:
-                self._json(400, {"error": "truncated_body"})
-                return None
-            chunks.append(part)
-            remaining -= len(part)
-        return b"".join(chunks)
-
-    def _storage_error(self, exc: Exception):
-        # Never log str(exc) or tracebacks: Firestore errors embed secret topic paths.
-        print(f"relay error: {type(exc).__name__}", file=sys.stderr, flush=True)
-        try:
-            self._json(503, {"error": "storage_unavailable"})
-        except OSError:
-            pass
+        body = self.rfile.read(expected)
+        return body if len(body) == expected else self._json(400, {"error": "truncated_body"})
 
     def _json(self, code: int, data: dict):
         self._send(code, json.dumps(data, separators=(",", ":")) + "\n", "application/json; charset=utf-8")
@@ -419,10 +400,8 @@ def build_default_store():
     return FirestoreStore(firestore, env("FIRESTORE_DATABASE") or "family-relay-db", env("RELAY_COLLECTION_PREFIX", ""))
 
 
-def create_server(host: str = "127.0.0.1", port: int = 0, store=None, claim_secret: str = "",
-                  require_claim_secret: bool = False, socket_timeout: float = SOCKET_TIMEOUT) -> RelayHTTPServer:
-    return RelayHTTPServer((host, port), store or build_default_store(), claim_secret,
-                           require_claim_secret=require_claim_secret, socket_timeout=socket_timeout)
+def create_server(host: str = "127.0.0.1", port: int = 0, store=None, **kwargs) -> RelayHTTPServer:
+    return RelayHTTPServer((host, port), store or build_default_store(), **kwargs)
 
 
 def main():
@@ -431,11 +410,7 @@ def main():
     server = create_server(host, int(os.environ.get("PORT") or "8080"),
                            claim_secret=os.environ.get("CLAIM_SECRET", ""),
                            require_claim_secret=on_cloud_run)
-
-    def stop(*_args):
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     print(f"Relay listening on http://localhost:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()
