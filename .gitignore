@@ -2,7 +2,6 @@ __pycache__/
 family-plan.md
 family-usage.md
 # This repository is public: notes about your own setup stay out of it
-TODO.md
 relay/vendor/
 .firebaserc
 firebase-applet-config.json

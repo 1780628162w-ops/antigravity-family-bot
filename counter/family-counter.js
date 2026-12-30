@@ -29,7 +29,7 @@ const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist'
 const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
 const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 90000);
 const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 15000));
-const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; our own relay allows 2000/day per computer.
+const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; on our own relay we cap at 2000/day to stay within free tier.
 const CHECK_MS = 300000; // Background check runs every 5 minutes. If that fails, the next request triggers it after this time.
 const RETRY_MS = 86400000; // A new version that didn't work is tried again the next day, because the connection can be the reason.
 const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted by hooks.
@@ -254,20 +254,22 @@ function decodeGenMetadata(raw) {
   return { model, input, rawInput, cached, output, ts: tsMs, steps, genId, hasUsage };
 }
 
-function openDb(db) {
-  if (!db || !changed(db)) return null;
+function withDb(db, fn, fallback = null) {
+  if (!db || !changed(db)) return fallback;
   const address = changed(db + '-wal') ? db : pathToFileURL(db).href + '?immutable=1';
+  let base;
   try {
-    return new (require('node:sqlite').DatabaseSync)(address, { readOnly: true });
+    base = new (require('node:sqlite').DatabaseSync)(address, { readOnly: true });
+    return fn(base);
   } catch {
-    return null;
+    return fallback;
+  } finally {
+    if (base) try { base.close(); } catch {}
   }
 }
 
 function readGenRows(db, afterIdx = -1) {
-  const base = openDb(db);
-  if (!base) return null;
-  try {
+  return withDb(db, (base) => {
     const raw = base.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(afterIdx);
     const decoded = [];
     let lastModel = '';
@@ -288,32 +290,22 @@ function readGenRows(db, afterIdx = -1) {
       decoded.push({ idx: Number(r.idx), ...d });
     }
     return { rows: decoded, lastModel };
-  } catch {
-    return null;
-  } finally {
-    try { base.close(); } catch {}
-  }
+  }, null);
 }
 
 function maxGenIdx(db) {
-  const base = openDb(db);
-  if (!base) return -1;
-  try {
+  return withDb(db, (base) => {
     const row = base.prepare('SELECT max(idx) AS m FROM gen_metadata').get();
     return row && Number.isFinite(Number(row.m)) && row.m !== null ? Number(row.m) : -1;
-  } catch {
-    return -1;
-  } finally {
-    try { base.close(); } catch {}
-  }
+  }, -1);
 }
 
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
 const chatKey = (id) => String(id || 'none').replace(/[^\w-]/g, '') || 'none';
 const place = (id) => file('chat-' + chatKey(id));
 const counts = (id) => ({
-  end: 0, line: null, step: -1, genIdx: -1, genIds: [], steps: [], genSigs: [], trSigs: [],
-  file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))),
+  end: 0, line: null, step: -1, genIdx: -1, genIds: [], steps: [], stepTs: [], genSigs: [], trSigs: [],
+  sawTokens: false, file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))),
 });
 const SIG_WINDOW_MS = 600000;
 const tokenSig = (inp, cached, out) => `${inp},${cached},${out}`;
@@ -348,18 +340,58 @@ function fullTranscript(chat) {
   return chat || '';
 }
 
-function readTranscriptBuf(chat) {
-  if (!chat) return Buffer.alloc(0);
+function readFileSlice(fullPath, start, len) {
+  if (len <= 0) return Buffer.alloc(0);
+  let fd;
   try {
-    const st = fs.statSync(chat);
-    if (st.isDirectory()) {
-      const parts = list(chat).filter((f) => f.isFile() && f.name.endsWith('.jsonl')).map((f) => f.name).sort()
-        .map((name) => { try { return fs.readFileSync(path.join(chat, name)); } catch { return Buffer.alloc(0); } });
-      return parts.length ? Buffer.concat(parts) : Buffer.alloc(0);
-    }
-    return fs.readFileSync(chat);
+    fd = fs.openSync(fullPath, 'r');
+    const buf = Buffer.allocUnsafe(len);
+    const got = fs.readSync(fd, buf, 0, len, start);
+    return got === len ? buf : buf.subarray(0, got);
   } catch {
     return Buffer.alloc(0);
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
+}
+
+// Reads only [fromByte, min(total, limitByte)) of a transcript file or sorted chunk folder.
+function readTranscriptRange(chat, fromByte = 0, limitByte = Infinity) {
+  if (!chat) return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
+  try {
+    const st = fs.statSync(chat);
+    if (!st.isDirectory()) {
+      const total = st.size;
+      const shrunk = total > 0 && fromByte > total;
+      const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
+      const endByte = Math.min(total, limitByte);
+      const buf = endByte > startByte ? readFileSlice(chat, startByte, endByte - startByte) : Buffer.alloc(0);
+      return { total, startByte, buf, shrunk };
+    }
+    const files = list(chat).filter((f) => f.isFile() && f.name.endsWith('.jsonl')).map((f) => f.name).sort()
+      .map((name) => {
+        const fullPath = path.join(chat, name);
+        try { return { fullPath, size: fs.statSync(fullPath).size }; } catch { return { fullPath, size: 0 }; }
+      });
+    const total = files.reduce((s, f) => s + f.size, 0);
+    const shrunk = total > 0 && fromByte > total;
+    const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
+    const endByte = Math.min(total, limitByte);
+    if (endByte <= startByte) return { total, startByte, buf: Buffer.alloc(0), shrunk };
+    const parts = [];
+    let offset = 0;
+    for (const f of files) {
+      const next = offset + f.size;
+      if (next > startByte && offset < endByte) {
+        const relStart = Math.max(0, startByte - offset);
+        const relEnd = Math.min(f.size, endByte - offset);
+        parts.push(readFileSlice(f.fullPath, relStart, relEnd - relStart));
+      }
+      offset = next;
+    }
+    return { total, startByte, buf: parts.length === 1 ? parts[0] : Buffer.concat(parts), shrunk };
+  } catch {
+    return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
   }
 }
 
@@ -406,21 +438,64 @@ function count(event, model, opts = {}) {
     }
     const installSince = Number(read(file('since'))) || 0;
     const maxTime = Number(opts.maxTime) || 0;
-    const text = readTranscriptBuf(chat);
-    const complete = text.length ? text.subarray(0, text.lastIndexOf('\n') + 1).toString('utf8') : '';
-    const lines = complete ? complete.slice(0, -1).split('\n') : [];
+    const switched = Boolean(known.file && chat && known.file !== chat);
 
-    // Build step -> created_at map from transcript to timestamp gen_metadata rows that omit 1.9.4.
-    const stepTimeMap = new Map();
-    for (const line of lines) {
-      const row = parseRow(line);
-      if (row && Number.isFinite(row.step_index)) {
-        const ts = Date.parse(row.created_at);
-        if (ts) stepTimeMap.set(row.step_index, ts);
+    let baseLine = Number.isInteger(known.line) ? known.line : 0;
+    let fromByte = switched ? 0 : (Number(known.end) || 0);
+    // One-time bootstrap for legacy cursors that saved byte `end` without `line`/`step`.
+    if (!switched && known.line === null && fromByte > 0) {
+      const probe = readTranscriptRange(chat, 0, fromByte);
+      if (probe.total > 0 && fromByte <= probe.total) {
+        const prefixText = probe.buf.toString('utf8');
+        const prefixLines = prefixText.split('\n');
+        baseLine = prefixLines.length - 1;
+        if (known.step < 0) {
+          for (let i = 0; i < baseLine; i++) {
+            const row = parseRow(prefixLines[i]);
+            if (!row) continue;
+            if (hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince) known.sawTokens = true;
+            if (!hasTokens(row)) continue;
+            if (Number.isFinite(row.step_index)) known.step = Math.max(known.step, row.step_index);
+            const ts = Date.parse(row.created_at);
+            if (ts) known.last = Math.max(known.last, ts);
+          }
+        }
       }
     }
 
+    const tail = readTranscriptRange(chat, fromByte);
+    const shrunk = tail.shrunk;
+    if (switched || shrunk) {
+      baseLine = 0;
+      known.sawTokens = false;
+      if (known.last) known.since = Math.max(known.since, known.last + 1);
+    }
+    const lastNl = tail.buf.lastIndexOf(0x0a);
+    const complete = lastNl >= 0 ? tail.buf.subarray(0, lastNl).toString('utf8') : '';
+    const newLines = lastNl >= 0 ? complete.split('\n') : [];
+
+    // Seed step -> created_at map from persisted recent steps + new transcript lines; only read full file on a cache miss.
+    const stepTimeMap = new Map(Array.isArray(known.stepTs) ? known.stepTs : []);
+    for (const line of newLines) {
+      const row = parseRow(line);
+      if (!row) continue;
+      const ts = Date.parse(row.created_at);
+      if (Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
+      if (hasTokenFields(row) && (ts || Date.now()) >= installSince) known.sawTokens = true;
+    }
+
     const gen = db ? readGenRows(db, known.genIdx) : null;
+    if (gen && gen.rows.some((g) => !g.ts && g.steps.some((s) => !stepTimeMap.has(s))) && tail.startByte > 0) {
+      const full = readTranscriptRange(chat, 0, tail.startByte);
+      const nl = full.buf.lastIndexOf(0x0a);
+      if (nl >= 0) {
+        for (const line of full.buf.subarray(0, nl).toString('utf8').split('\n')) {
+          const row = parseRow(line);
+          const ts = row && Date.parse(row.created_at);
+          if (row && Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
+        }
+      }
+    }
     const stepModelMap = new Map();
     if (gen && gen.rows.length) {
       for (const g of gen.rows) {
@@ -482,33 +557,17 @@ function count(event, model, opts = {}) {
       known.genIdx = newGenIdx;
     }
 
-    // 2. Fallback / secondary source: transcript_full.jsonl (and chunked logs), skipping steps covered by gen_metadata.
-    let start = known.line;
-    if (start === null) {
-      start = known.end > 0 && known.end <= text.length ? text.subarray(0, known.end).toString('utf8').split('\n').length - 1 : 0;
-    }
-    const switched = Boolean(known.file && chat && known.file !== chat);
-    const shrunk = Boolean(text.length && (start > lines.length || (known.line === null && known.end > text.length)));
-    if (switched || shrunk) {
-      start = 0;
-      if (known.last) known.since = Math.max(known.since, known.last + 1);
-    }
-    if (start > 0 && known.step < 0) {
-      lines.slice(0, start).forEach((line) => {
-        const row = parseRow(line);
-        if (!hasTokens(row)) return;
-        if (Number.isFinite(row.step_index)) known.step = Math.max(known.step, row.step_index);
-        const ts = Date.parse(row.created_at);
-        if (ts) known.last = Math.max(known.last, ts);
-      });
-    }
+    // 2. Fallback / secondary source: newly appended transcript lines, skipping steps covered by gen_metadata.
     const minTime = Math.max(known.since, installSince);
-    let processedLine = start;
+    let processedNew = 0;
+    let processedBytes = 0;
     let deferredFresh = false;
-    for (let i = start; i < lines.length; i++) {
-      const row = parseRow(lines[i]);
+    for (let i = 0; i < newLines.length; i++) {
+      const lineBytes = Buffer.byteLength(newLines[i], 'utf8') + 1;
+      const row = parseRow(newLines[i]);
       if (!row || !hasTokens(row)) {
-        if (!deferredFresh) processedLine = i + 1;
+        processedNew = i + 1;
+        processedBytes += lineBytes;
         continue;
       }
       const ts = Date.parse(row.created_at);
@@ -517,7 +576,8 @@ function count(event, model, opts = {}) {
         deferredFresh = true;
         break; // Stop advancing cursor so hooks or the next scan can process fresh lines.
       }
-      if (!deferredFresh) processedLine = i + 1;
+      processedNew = i + 1;
+      processedBytes += lineBytes;
       const rawIn = Math.max(0, Number(row.input_tokens) || 0);
       const cacheWrite = Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
       const fullIn = rawIn + cacheWrite;
@@ -545,30 +605,27 @@ function count(event, model, opts = {}) {
       rows.push([effTs, enriched, fullIn, cached, out]);
       trSigs.push([effTs, trRawSig, trFullSig, Number.isFinite(row.step_index) ? [row.step_index] : []]);
     }
-    if (text.length) {
-      if (deferredFresh) {
-        known.line = processedLine;
-        known.end = Buffer.byteLength(lines.slice(0, processedLine).join('\n') + (processedLine ? '\n' : ''), 'utf8');
-      } else {
-        known.end = text.lastIndexOf('\n') + 1;
-        known.line = lines.length;
-      }
+    if (tail.total > 0) {
+      known.end = deferredFresh ? (tail.startByte + processedBytes) : (lastNl >= 0 ? tail.startByte + lastNl + 1 : tail.startByte);
+      known.line = baseLine + processedNew;
       known.file = chat;
     }
 
     known.counted += rows.length;
+    if (tail.total > 0 && (rows.length || (!switched && !shrunk && saved && saved.sawTokens === undefined && known.counted > 0))) {
+      known.sawTokens = true;
+    }
     for (const row of rows) if (row[0] > known.last) known.last = row[0];
     known.genIds = [...seenGenIds].slice(-200);
     known.steps = [...seenSteps].slice(-200);
+    known.stepTs = [...stepTimeMap].slice(-60);
     const sigCutoff = Math.max(Date.now(), known.last) - SIG_WINDOW_MS;
     known.genSigs = genSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
     known.trSigs = trSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
 
     // Without numbers in either source, count the request itself so the bot detects schema changes.
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !(gen && gen.rows.some((r) => r.hasUsage)) && !lines.some((line) => {
-      const row = parseRow(line);
-      return hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince;
-    })) {
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !(gen && gen.rows.some((r) => r.hasUsage))
+        && !(tail.total > 0 && known.sawTokens)) {
       rows.push([Date.now(), model, 0, 0, 0]);
       known.blank++;
     }
@@ -579,7 +636,7 @@ function count(event, model, opts = {}) {
       }, false);
       if (!queued) return -1;
     }
-    if (text.length || rows.length || genChanged || migrated) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
+    if (tail.total > 0 || rows.length || genChanged || migrated) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
     return rows.length;
   }, -1);
 }
@@ -664,7 +721,7 @@ function changedPath(p) {
 }
 
 // Every chat on this computer, with its database and with the file that has the tokens.
-function chats() {
+function chats(seen = {}, limit = 0) {
   const seenChats = new Set();
   const found = [];
   for (const { root, dir } of conversationRoots()) {
@@ -674,8 +731,10 @@ function chats() {
       seenChats.add(id);
       const db = path.join(dir, 'conversations', f.name);
       const folder = path.join(dir, 'brain', id);
-      const tr = transcript(folder);
-      found.push({ root, id, db, at: Math.max(changed(db), changed(db + '-wal'), changedPath(tr)), folder });
+      const cachedTr = seen[id] && typeof seen[id].tr === 'string' ? fullTranscript(seen[id].tr) : '';
+      const tr = (cachedTr && changedPath(cachedTr)) ? cachedTr : transcript(folder);
+      found.push({ root, id, db, tr, at: Math.max(changed(db), changed(db + '-wal'), changedPath(tr)), folder });
+      if (limit && found.length >= limit) return found;
     }
   }
   return found;
@@ -700,17 +759,7 @@ function transcript(folder, depth = 0) {
 }
 
 // How many requests Antigravity itself has written down for a chat. Reads only their number.
-function requests(db) {
-  const base = openDb(db);
-  if (!base) return null;
-  try {
-    return base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n;
-  } catch {
-    return null; // This version of Antigravity or Node.js can't tell.
-  } finally {
-    try { base.close(); } catch {}
-  }
-}
+const requests = (db) => withDb(db, (base) => base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n, null);
 
 // What can be wrong, the worst first: work was not counted at all, it was counted without tokens, or
 // Antigravity did not run the counter, so that only the check counted it.
@@ -729,14 +778,18 @@ function compare() {
   const since = Number(read(file('since'))) || 0;
   const now = Date.now();
   let late = 0;
-  chats().filter((chat) => chat.at > since && chat.at !== (seen[chat.id] || {}).at)
+  const allChats = chats(seen);
+  for (const chat of allChats) {
+    if (chat.tr && seen[chat.id] && seen[chat.id].tr !== chat.tr) seen[chat.id].tr = chat.tr;
+  }
+  allChats.filter((chat) => chat.at > since && chat.at !== (seen[chat.id] || {}).at)
     .sort((a, b) => a.at - b.at)
-    .forEach(({ root, id, db, at, folder }) => {
+    .forEach(({ root, id, db, tr, at }) => {
       const idle = now - at > IDLE_MS;
-      const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id] };
+      const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id], ...(tr ? { tr } : {}) };
       const { counted, blank } = counts(id);
       const missed = count(
-        { conversationId: id, transcriptPath: transcript(folder) },
+        { conversationId: id, transcriptPath: tr },
         'gemini',
         { db, maxTime: idle ? 0 : now - ACTIVE_GRACE_MS },
       );
@@ -875,7 +928,7 @@ function works(program) {
 // The old version runs this in a new one. It must be able to look for the next update, and to check itself.
 async function test() {
   await receive(CONFIG.updates, 30000);
-  chats().slice(0, 1).forEach(({ db, folder }) => [requests(db), transcript(folder)]);
+  chats({}, 1).forEach(({ db, tr }) => [requests(db), tr]);
   console.log('works');
 }
 
@@ -1059,8 +1112,8 @@ async function setUp() {
   if (path.resolve(__filename) !== path.resolve(COUNTER)) fs.copyFileSync(__filename, COUNTER);
   // Only work from now on counts.
   fs.writeFileSync(file('since'), String(Date.now()));
-  fs.writeFileSync(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, at }) =>
-    [id, { at, made: requests(db) || 0, genIdx: maxGenIdx(db), counted: counts(id).counted, blank: counts(id).blank }]))));
+  fs.writeFileSync(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, tr, at }) =>
+    [id, { at, made: requests(db) || 0, genIdx: maxGenIdx(db), counted: counts(id).counted, blank: counts(id).blank, ...(tr ? { tr } : {}) }]))));
   fs.writeFileSync(file('checked'), '');
   [file('states.json'), file('task'), file('synced'), PLIST].forEach((f) => fs.rmSync(f, { force: true })); // Makes the check again.
   register();
