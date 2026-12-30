@@ -10,7 +10,7 @@ Claude and GPT: 0.3 of 3 Pros used (10%), 2.7 Pros left (90%), resets Thu 31 Dec
 
 - **Each person** gets a message when 50% and when 100% of their Pros are used, when the whole plan runs out and when it is back.
 - **At 100%,** the counter on their computers pauses Antigravity for them until the reset. Work that is already running may finish.
-- **Your family's group chat** gets a message about the whole plan at every 10%.
+- **Your family's group chat** gets a message about the whole plan only when a weekly quota runs out or resets (send `/usage` anytime to check in between).
 - **You** get all of these, and the week's total an hour before each reset: the whole plan, everyone's share and tokens, and what was used without a counter. Only you hear when someone's counter is broken.
 - **Everyone** can ask the bot anything, in private or in the group, such as "how much do I have left?". Your [Hermes](https://github.com/NousResearch/hermes-agent) profile `family-agent` answers.
 
@@ -170,7 +170,7 @@ rm -r ~/.hermes/profiles/family-agent/family-limit
 
 ## If something is wrong
 
-1. **No messages at all.** Run `agy usage`. If it asks you to sign in, run `agy login`. Then check that the computer is on and awake. Silence can also be normal: the next message comes only after another 10% is used.
+1. **No messages at all.** Send `/usage` to check whether the bot reads the quota, and run `agy usage` on the Mac (if it asks you to sign in, run `agy login`) and check that the computer is on and awake. Silence during normal use is expected: automatic messages go out only when someone reaches 50% or 100% of their Pros, when a weekly quota runs out or resets, or an hour before a reset.
 2. **The bot doesn't answer.** Look in the log above. `HTTPError 401` means the token was replaced, so run the setup again. `HTTPError 409` means that something else uses the same bot.
 3. **It answers `/usage` but not questions.** Run `hermes -p family-agent chat` and check that the profile's model works.
 4. **Someone's share stays at 0%.** Until their first counter connects, `/usage` shows you "no counter yet" next to their name.
