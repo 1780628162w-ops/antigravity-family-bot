@@ -1,14 +1,13 @@
 // Counts your Antigravity use, so the family bot can show your own share, and
 // pauses Antigravity when your share is used up.
 //
-// It reads the token numbers that Antigravity writes in its own chat files. It
-// sends only the model's name, the time and those numbers, and about itself a
-// random name for this computer, the system, its version and if it works. What
-// you write never leaves your computer.
+// It reads the model name, timestamp and token numbers from Antigravity's local
+// conversation databases (gen_metadata) with transcript_full.jsonl fallback. It
+// sends only those numbers and a random computer ID, OS, version and health
+// state. What you write never leaves your computer.
 //
-// Once an hour it checks itself: did Antigravity work on this computer, and was
-// that counted? It updates itself, but only with a version that the owner of
-// the plan has released and that the family's computer has signed.
+// Every 5 minutes it scans locally for missed turns (sending nothing when idle)
+// and once an hour checks for signed updates approved by the plan owner.
 //
 // The family bot sends you this file with the one line that sets it up. To take
 // it off again, run it with the word "remove".
@@ -24,16 +23,19 @@ const file = (name) => path.join(DIR, name);
 const COUNTER = file('family-counter.js');
 const GEMINI = path.join(os.homedir(), '.gemini');
 const HOOKS = path.join(GEMINI, 'config', 'hooks.json');
-const TASK = 'family-counter'; // The hourly check, in the computer's own list of tasks.
+const TASK = 'family-counter'; // The background check, in the computer's own list of tasks.
 const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist');
 const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
-const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 180000);
-const SLOW_MS = 600000; // The relay takes 250 messages a day from one home, so a busy day gets slower.
-const CHECK_MS = 5400000; // The computer runs the check every hour. If that fails, the next request does it after this time.
+const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 90000);
+const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 15000));
+const SLOW_MS = 600000; // The relay takes 250 messages a day from one home, so a very busy day slows down.
+const CHECK_MS = 300000; // Background check runs every 5 minutes. If that fails, the next request triggers it after this time.
 const RETRY_MS = 86400000; // A new version that didn't work is tried again the next day, because the connection can be the reason.
-const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted.
+const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted by hooks.
+const ACTIVE_GRACE_MS = Number(process.env.FAMILY_COUNTER_ACTIVE_GRACE_MS ?? (process.env.FAMILY_COUNTER_IDLE_MS === '0' ? 0 : 60000));
 const ENOUGH = 3; // Requests of a chat without a count before that is called a problem. One can be a canceled request.
 const ROWS = 40; // The relay takes up to 4096 letters in a message.
+const MIN_VALID_TS = Date.UTC(2025, 0, 1);
 
 const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
 const parse = (text) => { try { return JSON.parse(text); } catch { return null; } };
@@ -43,7 +45,8 @@ const list = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const SYSTEM = { darwin: 'Mac', win32: 'Windows' }[process.platform] || 'Linux';
 const THIRD_PARTY = /(?:^|[^a-z0-9])(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[134])(?:$|[^a-z0-9])/i;
-const GEMINI_MODEL = /(?:^|[^a-z0-9])(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|auto|pro|flash|flash[-_ ]?lite)(?:$|[^a-z0-9])/i;
+const GEMINI_MODEL = /(?:^|[^a-z0-9])(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|antigravity|auto|pro|flash|flash[-_ ]?lite)(?:$|[^a-z0-9])/i;
+const GENERIC_MODEL = /^(auto|default|unknown|orchestrator|gemini)$/i;
 const kind = (model) => (THIRD_PARTY.test(String(model || '')) ? 'other' : GEMINI_MODEL.test(String(model || '')) ? 'gemini' : 'other');
 
 // ------------------------------------------------------------ In Antigravity
@@ -70,7 +73,11 @@ async function hook() {
   try {
     const event = await input();
     const model = event.modelName || 'gemini';
-    if (count(event, model) > 0) {
+    const added = count(event, model);
+    if (event.hookEventName === 'Stop' && (added > 0 || read(file('waiting.txt')))) {
+      try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(file('flush'), ''); } catch {}
+      background('flush'); // Flush quickly at turn end so closing a laptop never strands rows overnight.
+    } else if (added > 0) {
       background('send'); // Antigravity never waits for the internet.
     }
     // Work that is already running may finish, with its helpers.
@@ -96,7 +103,7 @@ const background = (task) => spawn(process.execPath, [__filename, task], { detac
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
-// Short file lock so concurrent hooks (e.g. PostInvocation + Stop + hourly check) never double-count the same chat.
+// Short file lock so concurrent hooks (e.g. PostInvocation + Stop + background check) never double-count the same chat.
 function withLock(name, ms, fn, fallback) {
   const lock = file(name), end = Date.now() + ms;
   try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
@@ -113,35 +120,368 @@ function withLock(name, ms, fn, fallback) {
   }
 }
 
+// ------------------------------------------------------------ Protobuf / SQLite gen_metadata
+
+function pbVarint(buf, pos) {
+  let val = 0n, shift = 0n;
+  while (pos < buf.length && shift < 64n) {
+    const b = buf[pos++];
+    val |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [val, pos];
+    shift += 7n;
+  }
+  return null;
+}
+
+function pbFields(buf) {
+  if (!Buffer.isBuffer(buf) || !buf.length) return null;
+  const out = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const tagRes = pbVarint(buf, pos);
+    if (!tagRes) return null;
+    const tag = tagRes[0];
+    pos = tagRes[1];
+    const field = Number(tag >> 3n), wire = Number(tag & 7n);
+    if (field <= 0 || field > 536870911) return null;
+    if (wire === 0) {
+      const valRes = pbVarint(buf, pos);
+      if (!valRes) return null;
+      out.push([field, wire, valRes[0]]);
+      pos = valRes[1];
+    } else if (wire === 1) {
+      if (pos + 8 > buf.length) return null;
+      out.push([field, wire, buf.subarray(pos, pos + 8)]);
+      pos += 8;
+    } else if (wire === 2) {
+      const lenRes = pbVarint(buf, pos);
+      if (!lenRes) return null;
+      const len = Number(lenRes[0]);
+      pos = lenRes[1];
+      if (!Number.isFinite(len) || len < 0 || pos + len > buf.length) return null;
+      out.push([field, wire, buf.subarray(pos, pos + len)]);
+      pos += len;
+    } else if (wire === 5) {
+      if (pos + 4 > buf.length) return null;
+      out.push([field, wire, buf.subarray(pos, pos + 4)]);
+      pos += 4;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+const safeToken = (big) => (typeof big === 'bigint' && big >= 0n && big <= 1000000000n ? Number(big) : 0);
+const safeStr = (buf) => {
+  if (!Buffer.isBuffer(buf) || !buf.length || buf.length > 80) return '';
+  const s = buf.toString('utf8').trim();
+  return /^[\x20-\x7e]+$/.test(s) ? s : '';
+};
+
+// Decodes token counts, served model ID, timestamp, step indices, and generation UUID from gen_metadata.data.
+// Never reads prompt or message content; returns null on unknown/corrupt bytes so callers fall back safely.
+function decodeGenMetadata(raw) {
+  const buf = Buffer.isBuffer(raw) ? raw : raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
+  const top = pbFields(buf);
+  if (!top) return null;
+  let chatBuf = null, genId = '';
+  const steps = [];
+  for (const [f, w, v] of top) {
+    if (f === 1 && w === 2) chatBuf = v;
+    else if (f === 2 && w === 0) {
+      const s = safeToken(v);
+      if (s >= 0) steps.push(s);
+    } else if (f === 2 && w === 2) {
+      let p = 0;
+      while (p < v.length) {
+        const r = pbVarint(v, p);
+        if (!r) break;
+        steps.push(Number(r[0]));
+        p = r[1];
+      }
+    } else if (f === 4 && w === 2) {
+      genId = safeStr(v);
+    }
+  }
+  if (!chatBuf) return null;
+  const chat = pbFields(chatBuf);
+  if (!chat) return null;
+  let usageBuf = null, m19 = '', m21 = '', m22 = '', tsMs = 0;
+  for (const [f, w, v] of chat) {
+    if (f === 4 && w === 2) usageBuf = v;
+    else if (f === 19 && w === 2) m19 = safeStr(v) || m19;
+    else if (f === 21 && w === 2) m21 = safeStr(v) || m21;
+    else if (f === 22 && w === 2) m22 = safeStr(v) || m22;
+    else if (f === 9 && w === 2) {
+      const sub9 = pbFields(v);
+      if (sub9) {
+        for (const [sf, sw, sv] of sub9) {
+          if (sf === 4 && sw === 2) {
+            const tsFields = pbFields(sv);
+            if (tsFields) {
+              let sec = 0n, nanos = 0n;
+              for (const [tf, tw, tv] of tsFields) {
+                if (tf === 1 && tw === 0) sec = tv;
+                else if (tf === 2 && tw === 0) nanos = tv;
+              }
+              const ms = Number(sec) * 1000 + Math.floor(Number(nanos) / 1e6);
+              if (ms >= MIN_VALID_TS && ms <= Date.now() + 300000) tsMs = ms;
+            }
+          }
+        }
+      }
+    }
+  }
+  const model = m19 || m21 || m22 || '';
+  if (!usageBuf) return model ? { model, input: 0, rawInput: 0, cached: 0, output: 0, ts: tsMs, steps, genId, hasUsage: false } : null;
+  const usage = pbFields(usageBuf);
+  if (!usage) return null;
+  let input = 0, output = 0, cacheWrite = 0, cached = 0, thinking = 0;
+  for (const [f, w, v] of usage) {
+    if (w !== 0) continue;
+    if (f === 2) input = safeToken(v);
+    else if (f === 3) output = safeToken(v);
+    else if (f === 4) cacheWrite = safeToken(v);
+    else if (f === 5) cached = safeToken(v);
+    else if (f === 9) thinking = safeToken(v);
+  }
+  if (!output && thinking > 0) output = thinking;
+  const rawInput = input;
+  input += cacheWrite;
+  const hasUsage = (input > 0 || cached > 0 || output > 0);
+  return { model, input, rawInput, cached, output, ts: tsMs, steps, genId, hasUsage };
+}
+
+function openDb(db) {
+  if (!db || !changed(db)) return null;
+  const address = changed(db + '-wal') ? db : pathToFileURL(db).href + '?immutable=1';
+  try {
+    return new (require('node:sqlite').DatabaseSync)(address, { readOnly: true });
+  } catch {
+    return null;
+  }
+}
+
+function readGenRows(db, afterIdx = -1) {
+  const base = openDb(db);
+  if (!base) return null;
+  try {
+    const raw = base.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(afterIdx);
+    const decoded = [];
+    let lastModel = '';
+    if (afterIdx >= 0 && raw.length) {
+      try {
+        const prev = base.prepare('SELECT data FROM gen_metadata WHERE idx <= ? ORDER BY idx DESC LIMIT 3').all(afterIdx);
+        for (const p of prev) {
+          const d = decodeGenMetadata(p.data);
+          if (d && d.model) { lastModel = d.model; break; }
+        }
+      } catch {}
+    }
+    for (const r of raw) {
+      const d = decodeGenMetadata(r.data);
+      if (!d) continue;
+      if (d.model) lastModel = d.model;
+      else if (lastModel) d.model = lastModel;
+      decoded.push({ idx: Number(r.idx), ...d });
+    }
+    return { rows: decoded, lastModel };
+  } catch {
+    return null;
+  } finally {
+    try { base.close(); } catch {}
+  }
+}
+
+function maxGenIdx(db) {
+  const base = openDb(db);
+  if (!base) return -1;
+  try {
+    const row = base.prepare('SELECT max(idx) AS m FROM gen_metadata').get();
+    return row && Number.isFinite(Number(row.m)) && row.m !== null ? Number(row.m) : -1;
+  } catch {
+    return -1;
+  } finally {
+    try { base.close(); } catch {}
+  }
+}
+
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
 const chatKey = (id) => String(id || 'none').replace(/[^\w-]/g, '') || 'none';
 const place = (id) => file('chat-' + chatKey(id));
-const counts = (id) => ({ end: 0, line: null, step: -1, file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))) });
+const counts = (id) => ({
+  end: 0, line: null, step: -1, genIdx: -1, genIds: [], steps: [], genSigs: [], trSigs: [],
+  file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))),
+});
+const SIG_WINDOW_MS = 600000;
+const tokenSig = (inp, cached, out) => `${inp},${cached},${out}`;
+function takeSig(bag, ts, a, b, matchSteps = null) {
+  for (let i = 0; i < bag.length; i++) {
+    const [bt, ba, bb, bSteps] = bag[i];
+    if (Math.abs(ts - bt) > SIG_WINDOW_MS) continue;
+    if (ba !== a && ba !== b && bb !== a && bb !== b) continue;
+    if (matchSteps !== null) {
+      const steps = Array.isArray(bSteps) ? bSteps : [];
+      if (steps.length && !matchSteps.some((s) => steps.includes(s))) continue;
+    }
+    bag.splice(i, 1);
+    return true;
+  }
+  return false;
+}
 const tokenNums = (row) => (row && typeof row === 'object' ? [row.input_tokens, row.cache_read_tokens, row.output_tokens] : []);
 const hasTokenFields = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
 const hasTokens = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n > 0);
 const parseRow = (line) => (line.includes('_tokens"') ? parse(line) : null);
+const hashId = (text) => crypto.createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 
 function fullTranscript(chat) {
   if (chat) {
-    const full = path.join(path.dirname(chat), 'transcript_full.jsonl');
+    const dir = path.dirname(chat);
+    const full = path.join(dir, 'transcript_full.jsonl');
     if (changed(full)) return full;
+    const chunks = path.join(dir, 'chunks', 'transcript_full');
+    if (!changed(chat) && list(chunks).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return chunks;
   }
   return chat || '';
 }
 
+function readTranscriptBuf(chat) {
+  if (!chat) return Buffer.alloc(0);
+  try {
+    const st = fs.statSync(chat);
+    if (st.isDirectory()) {
+      const parts = list(chat).filter((f) => f.isFile() && f.name.endsWith('.jsonl')).map((f) => f.name).sort()
+        .map((name) => { try { return fs.readFileSync(path.join(chat, name)); } catch { return Buffer.alloc(0); } });
+      return parts.length ? Buffer.concat(parts) : Buffer.alloc(0);
+    }
+    return fs.readFileSync(chat);
+  } catch {
+    return Buffer.alloc(0);
+  }
+}
+
+function findDbForChat(chatPath, id) {
+  if (chatPath && id) {
+    const norm = path.resolve(chatPath);
+    const marker = path.sep + 'brain' + path.sep + id + path.sep;
+    const idx = norm.lastIndexOf(marker);
+    if (idx > 0) {
+      const candidate = path.join(norm.slice(0, idx), 'conversations', id + '.db');
+      if (changed(candidate)) return candidate;
+    }
+  }
+  if (id) {
+    for (const root of conversationRoots()) {
+      const candidate = path.join(root.dir, 'conversations', id + '.db');
+      if (changed(candidate)) return candidate;
+    }
+  }
+  return '';
+}
+
 // Saves the numbers of new requests as [time, model, input, cached, output].
-function count(event, model) {
+// Reads SQLite gen_metadata protobuf first when available (getting exact served model + billed tokens),
+// and falls back to transcript_full.jsonl (including chunked logs) with strict cross-source dedup.
+function count(event, model, opts = {}) {
   const key = chatKey(event.conversationId);
   return withLock('count-' + key + '.lock', 2000, () => {
-    const known = counts(event.conversationId);
-    // Antigravity can name a shorter copy of the chat's file. Track full lines + step_index so nothing is counted twice.
     const chat = fullTranscript(event.transcriptPath);
+    const db = opts.db || findDbForChat(chat, event.conversationId);
+    const saved = parse(read(place(event.conversationId)));
+    const known = counts(event.conversationId);
+    let migrated = false;
+    if (!saved || !Number.isInteger(saved.genIdx)) {
+      const seen = load('chats.json');
+      const entry = seen[event.conversationId] || seen[key];
+      if (entry && Number.isInteger(entry.genIdx)) {
+        known.genIdx = entry.genIdx;
+        migrated = true;
+      } else if (saved || entry) {
+        known.genIdx = maxGenIdx(db);
+        migrated = true;
+      }
+    }
     const installSince = Number(read(file('since'))) || 0;
-    let text = Buffer.alloc(0);
-    try { text = fs.readFileSync(chat); } catch {}
+    const maxTime = Number(opts.maxTime) || 0;
+    const text = readTranscriptBuf(chat);
     const complete = text.length ? text.subarray(0, text.lastIndexOf('\n') + 1).toString('utf8') : '';
     const lines = complete ? complete.slice(0, -1).split('\n') : [];
+
+    // Build step -> created_at map from transcript to timestamp gen_metadata rows that omit 1.9.4.
+    const stepTimeMap = new Map();
+    for (const line of lines) {
+      const row = parseRow(line);
+      if (row && Number.isFinite(row.step_index)) {
+        const ts = Date.parse(row.created_at);
+        if (ts) stepTimeMap.set(row.step_index, ts);
+      }
+    }
+
+    const gen = db ? readGenRows(db, known.genIdx) : null;
+    const stepModelMap = new Map();
+    if (gen && gen.rows.length) {
+      for (const g of gen.rows) {
+        if (g.model) for (const s of g.steps) stepModelMap.set(s, g.model);
+      }
+    }
+
+    const seenGenIds = new Set(Array.isArray(known.genIds) ? known.genIds : []);
+    const seenSteps = new Set(Array.isArray(known.steps) ? known.steps : []);
+    const genSigs = Array.isArray(known.genSigs) ? known.genSigs.slice() : [];
+    const trSigs = Array.isArray(known.trSigs) ? known.trSigs.slice() : [];
+    const rows = [];
+    let genChanged = false;
+
+    // 1. Primary source: SQLite gen_metadata protobuf rows (exact served model, retries, subagents, IDE).
+    if (gen && gen.rows.length) {
+      const dbAt = Math.max(changed(db + '-wal'), changed(db)) || Date.now();
+      let newGenIdx = known.genIdx;
+      for (const g of gen.rows) {
+        const stepTs = g.steps.map((s) => stepTimeMap.get(s)).find(Boolean);
+        const ts = g.ts || stepTs || dbAt;
+        if (maxTime && ts > maxTime) break; // Leave fresh active-chat rows for hooks first.
+        newGenIdx = Math.max(newGenIdx, g.idx);
+        genChanged = true;
+        if (!g.hasUsage) continue;
+        if (ts < installSince) {
+          for (const s of g.steps) {
+            seenSteps.add(s);
+            if (s > known.step) known.step = s;
+          }
+          continue;
+        }
+        const gid = g.genId ? hashId(g.genId) : '';
+        if (gid && seenGenIds.has(gid)) continue;
+        const rawSig = tokenSig(g.rawInput, g.cached, g.output);
+        const fullSig = tokenSig(g.input, g.cached, g.output);
+        if (g.steps.length && g.steps.every((s) => seenSteps.has(s) || (known.step >= 0 && s <= known.step))) {
+          takeSig(trSigs, ts, rawSig, fullSig, g.steps);
+          if (gid) seenGenIds.add(gid);
+          continue; // Already counted via transcript before SQLite flushed.
+        }
+        if (takeSig(trSigs, ts, rawSig, fullSig)) {
+          if (gid) seenGenIds.add(gid);
+          for (const s of g.steps) {
+            seenSteps.add(s);
+            if (s > known.step) known.step = s;
+          }
+          continue; // Already counted via transcript (missing or +1 shifted step_index).
+        }
+        const resolved = g.model || (!GENERIC_MODEL.test(model) ? model : '') || gen.lastModel || model;
+        rows.push([ts, resolved, g.input, g.cached, g.output]);
+        genSigs.push([ts, rawSig, fullSig, g.steps]);
+        if (gid) seenGenIds.add(gid);
+        for (const s of g.steps) {
+          seenSteps.add(s);
+          if (s > known.step) known.step = s;
+        }
+      }
+      known.genIdx = newGenIdx;
+    }
+
+    // 2. Fallback / secondary source: transcript_full.jsonl (and chunked logs), skipping steps covered by gen_metadata.
     let start = known.line;
     if (start === null) {
       start = known.end > 0 && known.end <= text.length ? text.subarray(0, known.end).toString('utf8').split('\n').length - 1 : 0;
@@ -151,11 +491,6 @@ function count(event, model) {
     if (switched || shrunk) {
       start = 0;
       if (known.last) known.since = Math.max(known.since, known.last + 1);
-    }
-    if (text.length) {
-      known.end = text.lastIndexOf('\n') + 1;
-      known.line = lines.length;
-      known.file = chat;
     }
     if (start > 0 && known.step < 0) {
       lines.slice(0, start).forEach((line) => {
@@ -167,26 +502,69 @@ function count(event, model) {
       });
     }
     const minTime = Math.max(known.since, installSince);
-    const rows = (text.length ? lines.slice(start) : [])
-      .map(parseRow)
-      .filter((row) => {
-        if (!hasTokens(row)) return false;
-        const ts = Date.parse(row.created_at);
-        if (Number.isFinite(row.step_index)) {
-          if ((ts || Date.now()) < installSince || row.step_index <= known.step) return false;
-          known.step = row.step_index;
-          return true;
+    let processedLine = start;
+    let deferredFresh = false;
+    for (let i = start; i < lines.length; i++) {
+      const row = parseRow(lines[i]);
+      if (!row || !hasTokens(row)) {
+        if (!deferredFresh) processedLine = i + 1;
+        continue;
+      }
+      const ts = Date.parse(row.created_at);
+      const effTs = ts || Date.now();
+      if (maxTime && effTs > maxTime) {
+        deferredFresh = true;
+        break; // Stop advancing cursor so hooks or the next scan can process fresh lines.
+      }
+      if (!deferredFresh) processedLine = i + 1;
+      const rawIn = Math.max(0, Number(row.input_tokens) || 0);
+      const cacheWrite = Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
+      const fullIn = rawIn + cacheWrite;
+      const cached = Math.max(0, Number(row.cache_read_tokens) || 0);
+      const out = Math.max(0, Number(row.output_tokens) || 0);
+      const trRawSig = tokenSig(rawIn, cached, out);
+      const trFullSig = tokenSig(fullIn, cached, out);
+      if (Number.isFinite(row.step_index)) {
+        if (effTs < installSince) continue;
+        if (row.step_index <= known.step || seenSteps.has(row.step_index)) {
+          takeSig(genSigs, effTs, trRawSig, trFullSig, [row.step_index]);
+          continue;
         }
-        if (ts) return ts >= minTime;
-        return !(switched || shrunk) && Date.now() >= minTime;
-      })
-      .map((row) => [Date.parse(row.created_at) || Date.now(), String(row.model || model),
-        Math.max(0, Number(row.input_tokens) || 0), Math.max(0, Number(row.cache_read_tokens) || 0),
-        Math.max(0, Number(row.output_tokens) || 0)]);
+        known.step = row.step_index;
+        seenSteps.add(row.step_index);
+      } else {
+        if (ts ? ts < minTime : (switched || shrunk) || Date.now() < minTime) continue;
+      }
+      if (takeSig(genSigs, effTs, trRawSig, trFullSig)) continue;
+      const rawModel = String(row.model || '');
+      const enriched = (!rawModel || GENERIC_MODEL.test(rawModel))
+        ? ((Number.isFinite(row.step_index) && stepModelMap.get(row.step_index))
+          || (gen && gen.lastModel) || (!GENERIC_MODEL.test(model) ? model : '') || rawModel || model)
+        : rawModel;
+      rows.push([effTs, enriched, fullIn, cached, out]);
+      trSigs.push([effTs, trRawSig, trFullSig, Number.isFinite(row.step_index) ? [row.step_index] : []]);
+    }
+    if (text.length) {
+      if (deferredFresh) {
+        known.line = processedLine;
+        known.end = Buffer.byteLength(lines.slice(0, processedLine).join('\n') + (processedLine ? '\n' : ''), 'utf8');
+      } else {
+        known.end = text.lastIndexOf('\n') + 1;
+        known.line = lines.length;
+      }
+      known.file = chat;
+    }
+
     known.counted += rows.length;
     for (const row of rows) if (row[0] > known.last) known.last = row[0];
-    // Without numbers in the file, count the request itself.
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !lines.some((line) => {
+    known.genIds = [...seenGenIds].slice(-200);
+    known.steps = [...seenSteps].slice(-200);
+    const sigCutoff = Math.max(Date.now(), known.last) - SIG_WINDOW_MS;
+    known.genSigs = genSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
+    known.trSigs = trSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
+
+    // Without numbers in either source, count the request itself so the bot detects schema changes.
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !(gen && gen.rows.some((r) => r.hasUsage)) && !lines.some((line) => {
       const row = parseRow(line);
       return hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince;
     })) {
@@ -200,7 +578,7 @@ function count(event, model) {
       }, false);
       if (!queued) return -1;
     }
-    if (text.length || rows.length) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
+    if (text.length || rows.length || genChanged || migrated) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
     return rows.length;
   }, -1);
 }
@@ -239,16 +617,59 @@ async function getPause(ms) {
   if (!last || parse(last)) fs.writeFileSync(file('pause.json'), last || '{}'); // The bot repeats a pause as long as it lasts.
 }
 
-// ------------------------------------------------------------ Every hour
+// ------------------------------------------------------------ Background scan (every 5 minutes)
+
+const SYNC_MS = Number(process.env.FAMILY_COUNTER_SYNC_MS ?? (process.env.FAMILY_COUNTER_BATCH_MS ? 0 : 3600000));
+
+function conversationRoots() {
+  const dirs = [];
+  const seen = new Set();
+  const add = (root, dir) => {
+    let real;
+    try { real = fs.realpathSync(dir); } catch { return; }
+    if (seen.has(real)) return;
+    seen.add(real);
+    dirs.push({ root, dir: real });
+  };
+  list(GEMINI)
+    .filter((d) => /^antigravity[\w-]*$/.test(d.name) && !/backup/i.test(d.name))
+    .forEach(({ name }) => add(name, path.join(GEMINI, name)));
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  add('antigravity-config', path.join(xdg, 'antigravity'));
+  if (xdg !== path.join(os.homedir(), '.config')) {
+    add('antigravity-config', path.join(os.homedir(), '.config', 'antigravity'));
+  }
+  return dirs;
+}
+
+function changedPath(p) {
+  if (!p) return 0;
+  try {
+    const st = fs.statSync(p);
+    if (!st.isDirectory()) return st.mtimeMs;
+    return list(p).filter((f) => f.isFile() && f.name.endsWith('.jsonl'))
+      .reduce((max, f) => Math.max(max, changed(path.join(p, f.name))), st.mtimeMs);
+  } catch {
+    return 0;
+  }
+}
 
 // Every chat on this computer, with its database and with the file that has the tokens.
 function chats() {
-  const roots = list(GEMINI).filter((dir) => /^antigravity[\w-]*$/.test(dir.name)); // Not a copy like "antigravity.backup".
-  return roots.flatMap(({ name: root }) => list(path.join(GEMINI, root, 'conversations')).filter((f) => f.name.endsWith('.db'))
-    .map((f) => {
-      const id = f.name.slice(0, -3), db = path.join(GEMINI, root, 'conversations', f.name);
-      return { root, id, db, at: Math.max(changed(db), changed(db + '-wal')), folder: path.join(GEMINI, root, 'brain', id) };
-    }));
+  const seenChats = new Set();
+  const found = [];
+  for (const { root, dir } of conversationRoots()) {
+    for (const f of list(path.join(dir, 'conversations')).filter((e) => e.name.endsWith('.db'))) {
+      const id = f.name.slice(0, -3);
+      if (seenChats.has(id)) continue;
+      seenChats.add(id);
+      const db = path.join(dir, 'conversations', f.name);
+      const folder = path.join(dir, 'brain', id);
+      const tr = transcript(folder);
+      found.push({ root, id, db, at: Math.max(changed(db), changed(db + '-wal'), changedPath(tr)), folder });
+    }
+  }
+  return found;
 }
 
 function transcript(folder, depth = 0) {
@@ -256,8 +677,12 @@ function transcript(folder, depth = 0) {
     const here = path.join(folder, name);
     if (changed(here)) return here;
   }
+  for (const sub of [path.join('chunks', 'transcript_full'), path.join('chunks', 'transcript')]) {
+    const dir = path.join(folder, sub);
+    if (list(dir).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return dir;
+  }
   if (depth < 4) {
-    for (const dir of list(folder).filter((f) => f.isDirectory())) {
+    for (const dir of list(folder).filter((f) => f.isDirectory() && f.name !== 'chunks')) {
       const found = transcript(path.join(folder, dir.name), depth + 1);
       if (found) return found;
     }
@@ -267,18 +692,14 @@ function transcript(folder, depth = 0) {
 
 // How many requests Antigravity itself has written down for a chat. Reads only their number.
 function requests(db) {
-  // While Antigravity works on a chat, its newest part is in a second file. Without that, open the
-  // chat as one that nobody changes, because SQLite would make that file and the chat would look new.
-  const address = changed(db + '-wal') ? db : pathToFileURL(db).href + '?immutable=1';
+  const base = openDb(db);
+  if (!base) return null;
   try {
-    const base = new (require('node:sqlite').DatabaseSync)(address, { readOnly: true });
-    try {
-      return base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n;
-    } finally {
-      base.close();
-    }
+    return base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n;
   } catch {
     return null; // This version of Antigravity or Node.js can't tell.
+  } finally {
+    try { base.close(); } catch {}
   }
 }
 
@@ -293,18 +714,31 @@ const state = () => {
 };
 
 // Compares what Antigravity did in each chat since the last check with what was counted, and counts what was missed.
+// Active chats are scanned incrementally for completed steps older than ACTIVE_GRACE_MS so hook-less IDE sessions report promptly.
 function compare() {
   const seen = load('chats.json'), states = load('states.json');
   const since = Number(read(file('since'))) || 0;
+  const now = Date.now();
   let late = 0;
-  chats().filter((chat) => chat.at > since && Date.now() - chat.at > IDLE_MS && chat.at !== (seen[chat.id] || {}).at)
+  chats().filter((chat) => chat.at > since && chat.at !== (seen[chat.id] || {}).at)
     .sort((a, b) => a.at - b.at)
     .forEach(({ root, id, db, at, folder }) => {
+      const idle = now - at > IDLE_MS;
       const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id] };
       const { counted, blank } = counts(id);
-      const missed = count({ conversationId: id, transcriptPath: transcript(folder) }, 'gemini');
+      const missed = count(
+        { conversationId: id, transcriptPath: transcript(folder) },
+        'gemini',
+        { db, maxTime: idle ? 0 : now - ACTIVE_GRACE_MS },
+      );
       if (missed < 0) return;
       late += missed;
+      if (!idle) {
+        if (missed > 0) {
+          seen[id] = { ...before, counted: before.counted + missed, late: before.late + missed };
+        }
+        return;
+      }
       const work = {
         counted: counted - before.counted, blank: blank - before.blank, late: before.late + missed,
         made: (requests(db) ?? before.made) - before.made,
@@ -312,7 +746,7 @@ function compare() {
       const result = work.counted > 0 ? 'ok' : work.late >= ENOUGH ? 'missed' : work.blank >= ENOUGH ? 'tokens'
         : work.made - work.late - work.blank >= ENOUGH ? 'broken' : null;
       // Without enough work to judge, the next check looks at all of it again.
-      seen[id] = result ? { at, made: before.made + work.made, counted: counted + missed, blank, late: 0 }
+      seen[id] = result ? { ...before, at, made: before.made + work.made, counted: counted + missed, blank, late: 0 }
         : { ...before, at, counted: before.counted + missed, late: work.late };
       if (result) states[root] = result; // The newest chat decides.
     });
@@ -326,23 +760,28 @@ async function check() {
   try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
   try { if (Date.now() - fs.statSync(lock).mtimeMs > 180000) fs.unlinkSync(lock); } catch {}
   try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; }
-  let needSend = false, handoff = false;
+  let needSend = false, fast = false, handoff = false;
   try {
     fs.writeFileSync(file('checked'), '');
-    if (await update().catch(() => {})) {
-      try { fs.rmSync(lock, { force: true }); } catch {}
-      handoff = true;
-      background('updated');
-      return; // First, because an update can repair whatever is wrong below.
+    const dueSync = !SYNC_MS || (Date.now() - changed(file('synced')) >= SYNC_MS);
+    if (dueSync) {
+      if (await update().catch(() => {})) {
+        try { fs.rmSync(lock, { force: true }); } catch {}
+        handoff = true;
+        background('updated');
+        return; // First, because an update can repair whatever is wrong below.
+      }
+      await getPause(30000).catch(() => {});
+      fs.writeFileSync(file('synced'), '');
     }
-    await getPause(30000).catch(() => {});
     const late = compare();
+    fast = late > 0;
     needSend = Boolean(late || read(file('waiting.txt')) || read(file('sending.txt'))
       || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
   } finally {
     if (!handoff) try { fs.rmSync(lock, { force: true }); } catch {}
   }
-  if (needSend) await sendWaiting();
+  if (needSend) await sendWaiting(fast);
 }
 
 let computer = '';
@@ -395,6 +834,7 @@ async function update() {
 // The new version starts its work here. It can change how it runs, which may stop the check that installed it.
 async function updated() {
   fs.rmSync(file('states.json'), { force: true }); // It may have repaired the problem.
+  fs.rmSync(file('synced'), { force: true });
   register();
   await check();
 }
@@ -460,19 +900,36 @@ function addUp() {
   if (moved) drain();
 }
 
-// Waits a little, then sends all the use of that time in one go.
-async function sendWaiting() {
+async function waitDelay(targetMs, flushMs) {
+  const start = Date.now();
+  while (true) {
+    const fast = fs.existsSync(file('flush'));
+    const limit = fast ? Math.min(targetMs, flushMs) : targetMs;
+    const left = start + limit - Date.now();
+    if (left <= 0) return;
+    await wait(Math.min(left, 1000));
+  }
+}
+
+// Waits briefly to coalesce rapid bursts, then sends all waiting use in one go (fast ~15s debounce on Stop/check).
+async function sendWaiting(fast = false) {
   const lock = file('send.lock');
   try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
+  if (fast) {
+    try { fs.writeFileSync(file('flush'), ''); } catch {}
+  }
   try { if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock); } catch {}
-  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; } // Another one is already waiting.
+  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; } // Another one is already waiting (and will observe flush).
   try {
     do {
       const today = new Date().toISOString().slice(0, 10);
       const [day, sent] = read(file('sent')).split(' ');
       const already = day === today ? Number(sent) || 0 : 0;
       await getPause(30000).catch(() => {});
-      await wait(already < 120 ? BATCH_MS : SLOW_MS);
+      const delay = already < 180 ? BATCH_MS : SLOW_MS;
+      const fastDelay = already < 220 ? FLUSH_MS : SLOW_MS;
+      await waitDelay(delay, fastDelay);
+      try { fs.rmSync(file('flush'), { force: true }); } catch {}
       fs.utimesSync(lock, new Date(), new Date());
       addUp();
       const rows = read(file('sending.txt')).split('\n').filter((line) => {
@@ -512,7 +969,7 @@ function write(f, text) {
   return true;
 }
 
-// Makes Antigravity run the counter, and the computer the check.
+// Makes Antigravity run the counter, and the computer the 5-minute background check.
 function register() {
   const hooks = readHooks();
   const run = [{ type: 'command', command: command(), timeout: 15 }];
@@ -524,16 +981,16 @@ function register() {
     if (write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
       + '\n<key>ProgramArguments</key><array>' + [node(), COUNTER, 'check'].map(xml).join('') + '</array>\n'
       + '<key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key>' + xml('1') + '</dict>\n'
-      + '<key>StartInterval</key><integer>3600</integer>\n</dict></plist>\n')) {
+      + '<key>StartInterval</key><integer>300</integer>\n</dict></plist>\n')) {
       stopTask();
       // The old one can take a moment to stop.
       spawnSync('sh', ['-c', 'for i in 1 2 3 4 5; do launchctl bootstrap gui/$(id -u) "$0" && break; sleep 1; done', PLIST]);
     }
   } else if (process.platform === 'win32') {
     // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
-    const minute = String((parseInt(computerId(), 16) || 0) % 60).padStart(2, '0');
+    const minute = String((parseInt(computerId(), 16) || 0) % 5).padStart(2, '0');
     const task = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
-      + '<Triggers><TimeTrigger><Repetition><Interval>PT1H</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
+      + '<Triggers><TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
       + ':00</StartBoundary></TimeTrigger></Triggers><Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
       + '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable></Settings>'
       + '<Actions><Exec><Command>conhost.exe</Command><Arguments>'
@@ -592,9 +1049,9 @@ async function setUp() {
   // Only work from now on counts.
   fs.writeFileSync(file('since'), String(Date.now()));
   fs.writeFileSync(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, at }) =>
-    [id, { at, made: requests(db) || 0, counted: counts(id).counted, blank: counts(id).blank }]))));
+    [id, { at, made: requests(db) || 0, genIdx: maxGenIdx(db), counted: counts(id).counted, blank: counts(id).blank }]))));
   fs.writeFileSync(file('checked'), '');
-  [file('states.json'), file('task'), PLIST].forEach((f) => fs.rmSync(f, { force: true })); // Makes the check again.
+  [file('states.json'), file('task'), file('synced'), PLIST].forEach((f) => fs.rmSync(f, { force: true })); // Makes the check again.
   register();
   console.log('Done. Restart Antigravity, and the family bot shows your share from now on.');
 }
@@ -609,4 +1066,4 @@ function remove() {
   console.log('Removed. Restart Antigravity.');
 }
 
-({ hook, send: sendWaiting, check, test, updated, remove }[process.argv[2]] || setUp)();
+({ hook, send: () => sendWaiting(false), flush: () => sendWaiting(true), check, test, updated, remove }[process.argv[2]] || setUp)();

@@ -79,41 +79,42 @@ These work too, in private or in the group:
 | `/add Sam 3, Kim 1` | Gives them these Pros, or changes them |
 | `/remove Sam` | Takes Sam out for good |
 | `/pause off` | In private, stops pausing people at 100%. They still get a message. `/pause on` starts it again. |
+| `/reset [gemini\|claude]` | In private, clears tracked shares and realigns one or both weekly quotas with the current live reading |
 | `/usage` | In private, shows the whole plan and everyone's share |
 
 The plan is kept in `family-plan.md` in your home folder, with one line for each person, like `- Sam: 3`. You can also change that file, or ask `family-agent` in a normal chat in the Hermes app. The bot reads it every minute. If a line has a mistake, the bot tells you and keeps the old plan.
 
-The bot also writes `family-usage.md` next to the plan file every 3 minutes, so that `family-agent` can tell you in the Hermes app what everyone has used, with the tokens of each model. Hermes must be allowed to read that folder.
+The bot also writes `family-usage.md` next to the plan file every 3 minutes, so that `family-agent` can tell you in the Hermes app what everyone has used, with the tokens of each model and a compact audit trail of recent quota drops and resets. Hermes must be allowed to read that folder.
 
 Then each person does this:
 
 1. Tap **Join** under the bot's message in the group, press **Start** and choose their name. The bot tells you who has joined. Only people in the group can do this. If the button is far up, write `/join` in the group to get it again. For someone else, `/usage` shows you a private link that works for one person.
 2. On each computer where they use Antigravity, also if it is only controlled from a phone, save the `family-counter.js` file from the bot in Downloads, and paste the one line that the bot sends into Terminal or PowerShell. Nothing else has to be installed, because it uses the Node.js inside Antigravity.
-3. Restart Antigravity. A Mac also says that software from Google can run in the background. That is the counter, which checks itself once an hour with Antigravity's own program.
+3. Restart Antigravity. A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 5 minutes (sending nothing when idle) and checks for signed updates once an hour.
 
-They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer, save the file in Downloads again and paste the line with one more word: on a Mac, ` remove` at the very end, and on Windows, ` remove` right before ` | Out-Host`. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also notices when it is broken.
+They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer, save the file in Downloads again and paste the line with one more word: on a Mac, ` remove` at the very end, and on Windows, ` remove` right before ` | Out-Host`. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
 
 Both lines were tried on real computers, a Mac and a PC with Windows.
 
-**Add yourself the same way.** You need no link if your name in the plan is your first name in Telegram. Send `/counter` to get your counter. Without a counter on your own computers, your use can be counted as someone else's.
+**Add yourself the same way.** You need no link if your name in the plan is your first name in Telegram. Send `/counter` to get your counter. Without a counter on your own computers, your use shows up as "Unknown".
 
 ## How the split works
 
-Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every 3 minutes, the bot reads the weekly quotas only (never the 5-hour limits) and splits each drop between the people who worked around that time.
+Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every 3 minutes, the bot reads the weekly quotas only (never the 5-hour limits) and splits each drop between the people who worked in its tight time window.
 
 - **Big jobs count more.** A cached input token counts as a tenth of a new one, and an output token as six, like in Google's prices for Gemini Pro.
 - **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time. First-party Antigravity models (`auto`, `Orchestrator`, `Neon`, `Carbon`, `Hydrogen`, `Helium`, `Argon`, `Genie`) are counted under Gemini; third-party models (`Claude`, `GPT`) are counted under Claude and GPT.
 - **One Pro is always a twentieth (5%) of the weekly plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. Even if the bot starts mid-week, a Pro keeps its real size and usage from before the bot started is shown separately rather than shrinking anyone's Pros.
-- **Shares are 15 to 30 minutes behind.** Google's number often drops by 1% for a few minutes and comes back, so the bot waits until a drop stays. What Google gives back later comes off the newest use. The counters report every 3 minutes, and every 10 minutes after about 6 hours of work in a day, to stay within the relay's daily limit.
-- **A late report corrects the last day.** A computer can be closed or offline for hours, so the bot splits the last 24 hours again at every check.
-- **Use without a counter** gets its own "Unknown" line after about 2 hours and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If a drop is far larger than the counted tokens can plausibly explain, counted people only pay up to their expected share and the rest waits for late counters or becomes "Unknown".
+- **Shares are ~15 minutes behind and lock permanently after 1 hour.** Google's number can wobble by 1–2% and come back, so the bot waits 15 minutes for a drop to settle and allows brief concurrent refinement before locking the drop permanently after 1 hour. Once locked (attributed or "Unknown"), a drop is never retroactively re-split by later reports.
+- **Clean resets on scheduled rollovers and bonus quota gifts.** When a weekly quota resets on schedule, refills back to 100% from an official bonus gift, or jumps up past recent unfinalized drops, the bot hard-clears that quota's prior shares, drops, tokens, and Unknowns and blocks pre-reset requests from bleeding into the new cycle. Any inconsistent state auto-heals on check, and the owner can run `/reset` in private if needed.
+- **Use without a counter** locks into its own "Unknown" line after 1 hour and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If a drop is far larger than counted tokens can plausibly explain (or spans a bot outage), counted people only pay up to their expected share and the rest locks into "Unknown" with a reason code recorded in `family-usage.md`.
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
 - **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use shows up as "Unknown". If the counter has a problem, Antigravity carries on as normal.
-- **What people write in Antigravity stays private.** The counter looks in Antigravity's chat files for the token numbers. It sends the time, the name of the model and the numbers. About itself, it sends a random name for the computer, the system, its version and if it works. They travel through [ntfy.sh](https://ntfy.sh), a free public relay, under a long random name.
+- **What people write in Antigravity stays private.** The counter reads only the model name, timestamp, and token counts from Antigravity's local SQLite `gen_metadata` records (with `transcript_full.jsonl` fallback). It sends only those numbers plus a random computer ID, OS, version, and health state through [ntfy.sh](https://ntfy.sh) under a long random topic, flushing quickly (~15 seconds) when a turn ends.
 
 ## Broken counters and new versions
 
-About once an hour, each counter checks itself. It compares on that computer how many requests Antigravity has written down with how many were counted, and sends only the result:
+Every 5 minutes, each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, sending nothing over the network when idle. Once an hour it checks for signed counter updates and compares how many requests Antigravity recorded with how many were counted:
 
 | Did Antigravity work? | Was it counted? | What you hear |
 | --- | --- | --- |
