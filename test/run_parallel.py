@@ -18,14 +18,9 @@ for p in (str(ROOT_DIR), str(TEST_DIR)):
         sys.path.insert(0, p)
 
 
-def collect_ids(suite: unittest.TestSuite) -> list[str]:
-    ids: list[str] = []
+def ids(suite):
     for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            ids.extend(collect_ids(item))
-        else:
-            ids.append(item.id())
-    return ids
+        yield from ids(item) if isinstance(item, unittest.TestSuite) else [item.id()]
 
 
 def run_one(test_id: str) -> tuple[str, float, bool, str]:
@@ -37,8 +32,7 @@ def run_one(test_id: str) -> tuple[str, float, bool, str]:
 
 
 def main() -> int:
-    discovered = unittest.defaultTestLoader.discover(str(TEST_DIR))
-    test_ids = collect_ids(discovered)
+    test_ids = list(ids(unittest.defaultTestLoader.discover(str(TEST_DIR))))
     workers = int(os.environ.get("TEST_WORKERS") or min(4, os.cpu_count() or 4))
     t0 = time.monotonic()
     failures: list[tuple[str, str]] = []

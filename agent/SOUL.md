@@ -69,7 +69,8 @@ plan.
      about someone else's, say that only OWNER can see that.
    - When a new version of the counter (or a move to a new relay) is ready, the bot asks OWNER with a
      button. Only that button sends it out. You can't, so never say that you did. While computers are
-     moving to a new relay, `USAGE_FILE` and `/usage` show how many have moved and which ones have not yet.
+     moving to a new relay, `USAGE_FILE` and `/usage` show how many have moved and which ones have not yet
+     (kept open up to 30 days for offline computers, or OWNER can end dual-polling early with `/donemove`).
 4. Keep the plan file, when OWNER asks.
 
 ## The plan file

@@ -10,13 +10,13 @@
 // and once an hour checks for signed updates approved by the plan owner.
 //
 // The family bot sends you this file with the one line that sets it up. To take
-// it off again, run it with the word "remove".
+// it off again, run ~/.family-counter/run remove (or run.cmd remove on Windows).
 
 const CONFIG = {}; // The family bot fills this in for each person.
 const RELAY = null; // Filled in before signing when the family runs its own relay.
 
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
-const zlib = require('zlib'), { pathToFileURL } = require('url');
+const zlib = require('zlib');
 const { spawn, spawnSync } = require('child_process');
 
 const DIR = path.join(os.homedir(), '.family-counter');
@@ -29,13 +29,13 @@ const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist'
 const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
 const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 90000);
 const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 15000));
-const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; on our own relay we cap at 2000/day to stay within free tier.
+const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; our own relay caps at 2000/day.
 const CHECK_MS = 300000; // Background check runs every 5 minutes. If that fails, the next request triggers it after this time.
-const RETRY_MS = 86400000; // A new version that didn't work is tried again the next day, because the connection can be the reason.
 const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted by hooks.
 const ACTIVE_GRACE_MS = Number(process.env.FAMILY_COUNTER_ACTIVE_GRACE_MS ?? (process.env.FAMILY_COUNTER_IDLE_MS === '0' ? 0 : 60000));
 const ENOUGH = 3; // Requests of a chat without a count before that is called a problem. One can be a canceled request.
-const ROWS = 40; // The relay takes up to 4096 letters in a message.
+const ROWS = 40; // Upper bound on rows per message; send() also caps total UTF-8 bytes below the 4096-byte relay limit.
+const MAX_QUEUE_AGE_MS = 7 * 86400000;
 const MIN_VALID_TS = Date.UTC(2025, 0, 1);
 
 const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -44,6 +44,15 @@ const load = (name) => parse(read(file(name))) || {};
 const changed = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
 const list = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const touch = (name) => { try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(file(name), ''); } catch {} };
+const detach = (cmd, args, opts) => {
+  try {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true, ...opts });
+    child.on('error', () => {});
+    child.unref();
+  } catch {}
+};
+const background = (task) => detach(process.execPath, [__filename, task]);
 const SYSTEM = { darwin: 'Mac', win32: 'Windows' }[process.platform] || 'Linux';
 const THIRD_PARTY = /(?:^|[^a-z0-9])(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[134])(?:$|[^a-z0-9])/i;
 const GEMINI_MODEL = /(?:^|[^a-z0-9])(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|antigravity|auto|pro|flash|flash[-_ ]?lite)(?:$|[^a-z0-9])/i;
@@ -68,15 +77,13 @@ const input = () => new Promise((done) => {
 // Runs before and after each model request, and when the work ends.
 async function hook() {
   let reply = {};
-  try {
-    if (Date.now() - changed(file('checked')) > CHECK_MS) background('check');
-  } catch {}
+  if (Date.now() - changed(file('checked')) > CHECK_MS) background('check');
   try {
     const event = await input();
     const model = event.modelName || 'gemini';
     const added = count(event, model);
     if (event.hookEventName === 'Stop' && (added > 0 || read(file('waiting.txt')))) {
-      try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(file('flush'), ''); } catch {}
+      touch('flush');
       background('flush'); // Flush quickly at turn end so closing a laptop never strands rows overnight.
     } else if (added > 0) {
       background('send'); // Antigravity never waits for the internet.
@@ -87,7 +94,7 @@ async function hook() {
       // The owner may have given more Pros, or the last ones were used up since then.
       let reason = paused(model);
       if (reason || Date.now() - changed(file('pause.json')) > SLOW_MS) {
-        await getPause(3000).catch(() => {});
+        await getPause(Number(process.env.FAMILY_COUNTER_PAUSE_MS || 7000)).catch(() => {});
         reason = paused(model);
       }
       if (reason) {
@@ -100,25 +107,57 @@ async function hook() {
   process.stdout.write(JSON.stringify(reply), () => process.exit());
 }
 
-const background = (task) => spawn(process.execPath, [__filename, task], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+const rm = (f, opts) => { try { fs.rmSync(f, { force: true, maxRetries: 5, retryDelay: 50, ...opts }); } catch {} };
 
-// Short file lock so concurrent hooks (e.g. PostInvocation + Stop + background check) never double-count the same chat.
+function retryFs(fn) {
+  for (let i = 0; ; i++) {
+    try { return fn(); } catch (err) {
+      if (i > 4 || !/^(EBUSY|EPERM|EACCES)$/.test(err && err.code)) throw err;
+      Atomics.wait(SLEEP, 0, 0, 40 * (i + 1));
+    }
+  }
+}
+
+function save(target, text) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    retryFs(() => fs.renameSync(tmp, target));
+  } catch (err) {
+    rm(tmp);
+    throw err;
+  }
+}
+
+// Files that Antigravity or the computer may be using are written atomically and only when they change.
+const write = (f, text) => read(f) !== text && (save(f, text), true);
+
+// Takes a lock file, first moving aside one older than staleMs that a crashed run left behind.
+// Returns the unique owner token so unlock() never deletes another active process's lock after laptop sleep.
+function tryLock(lock, staleMs) {
+  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
+  if (Date.now() - (changed(lock) || Infinity) > staleMs) {
+    const stale = `${lock}.stale.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+    try { fs.renameSync(lock, stale); rm(stale); } catch {}
+  }
+  const token = `${process.pid}:${crypto.randomBytes(6).toString('hex')}`;
+  try { fs.writeFileSync(lock, token, { flag: 'wx' }); return token; } catch { return ''; }
+}
+
+const unlock = (lock, token) => { if (!token || read(lock) === token) rm(lock); };
+
+// Short file lock so concurrent hooks (PostInvocation + Stop + background check) never double-count the same chat.
+// Waiters give up after `ms`, but a lock is only broken after a minute, so a slow count() is never run twice at once.
 function withLock(name, ms, fn, fallback) {
   const lock = file(name), end = Date.now() + ms;
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  while (true) {
-    try { if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock); } catch {}
-    try { fs.closeSync(fs.openSync(lock, 'wx')); break; } catch {}
+  let token = '';
+  while (!(token = tryLock(lock, 60000))) {
     if (Date.now() >= end) return fallback;
     Atomics.wait(SLEEP, 0, 0, 10);
   }
-  try {
-    return fn();
-  } finally {
-    try { fs.rmSync(lock, { force: true }); } catch {}
-  }
+  try { return fn(); } finally { unlock(lock, token); }
 }
 
 // ------------------------------------------------------------ Protobuf / SQLite gen_metadata
@@ -137,41 +176,25 @@ function pbVarint(buf, pos) {
 function pbFields(buf) {
   if (!Buffer.isBuffer(buf) || !buf.length) return null;
   const out = [];
-  let pos = 0;
-  while (pos < buf.length) {
-    const tagRes = pbVarint(buf, pos);
-    if (!tagRes) return null;
-    const tag = tagRes[0];
-    pos = tagRes[1];
-    const field = Number(tag >> 3n), wire = Number(tag & 7n);
+  for (let pos = 0; pos < buf.length;) {
+    const tag = pbVarint(buf, pos);
+    if (!tag) return null;
+    const field = Number(tag[0] >> 3n), wire = Number(tag[0] & 7n);
     if (field <= 0 || field > 536870911) return null;
-    if (wire === 0) {
-      const valRes = pbVarint(buf, pos);
-      if (!valRes) return null;
-      out.push([field, wire, valRes[0]]);
-      pos = valRes[1];
-    } else if (wire === 1) {
-      if (pos + 8 > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + 8)]);
-      pos += 8;
-    } else if (wire === 2) {
-      const lenRes = pbVarint(buf, pos);
-      if (!lenRes) return null;
-      const len = Number(lenRes[0]);
-      pos = lenRes[1];
-      if (!Number.isFinite(len) || len < 0 || pos + len > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + len)]);
-      pos += len;
-    } else if (wire === 5) {
-      if (pos + 4 > buf.length) return null;
-      out.push([field, wire, buf.subarray(pos, pos + 4)]);
-      pos += 4;
-    } else {
-      return null;
-    }
+    const num = wire === 0 || wire === 2 ? pbVarint(buf, tag[1]) : [0n, tag[1]];
+    if (!num) return null;
+    pos = num[1];
+    if (wire === 0) { out.push([field, wire, num[0]]); continue; }
+    const len = wire === 2 ? Number(num[0]) : { 1: 8, 5: 4 }[wire]; // Other wire types are unknown.
+    if (len === undefined || pos + len > buf.length) return null;
+    out.push([field, wire, buf.subarray(pos, pos + len)]);
+    pos += len;
   }
   return out;
 }
+
+// The last value of a field, as protobuf reads a repeated singular field.
+const pbLast = (fields, field, wire = 2) => fields?.findLast(([f, w]) => f === field && w === wire)?.[2];
 
 const safeToken = (big) => (typeof big === 'bigint' && big >= 0n && big <= 1000000000n ? Number(big) : 0);
 const safeStr = (buf) => {
@@ -180,86 +203,49 @@ const safeStr = (buf) => {
   return /^[\x20-\x7e]+$/.test(s) ? s : '';
 };
 
-// Decodes token counts, served model ID, timestamp, step indices, and generation UUID from gen_metadata.data.
+// Decodes token counts, served model ID, timestamp and step indices from gen_metadata.data.
 // Never reads prompt or message content; returns null on unknown/corrupt bytes so callers fall back safely.
 function decodeGenMetadata(raw) {
-  const buf = Buffer.isBuffer(raw) ? raw : raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null;
-  const top = pbFields(buf);
-  if (!top) return null;
-  let chatBuf = null, genId = '';
-  const steps = [];
-  for (const [f, w, v] of top) {
-    if (f === 1 && w === 2) chatBuf = v;
-    else if (f === 2 && w === 0) {
-      const s = safeToken(v);
-      if (s >= 0) steps.push(s);
-    } else if (f === 2 && w === 2) {
-      let p = 0;
-      while (p < v.length) {
-        const r = pbVarint(v, p);
-        if (!r) break;
-        steps.push(Number(r[0]));
-        p = r[1];
-      }
-    } else if (f === 4 && w === 2) {
-      genId = safeStr(v);
-    }
-  }
-  if (!chatBuf) return null;
-  const chat = pbFields(chatBuf);
+  const top = pbFields(raw instanceof Uint8Array ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : null);
+  const chat = pbFields(pbLast(top, 1));
   if (!chat) return null;
-  let usageBuf = null, m19 = '', m21 = '', m22 = '', tsMs = 0;
+  const text = (field) => chat.reduce((s, [f, w, v]) => (f === field && w === 2 && safeStr(v)) || s, '');
+  const model = text(19) || text(21) || text(22);
+  const usageBuf = pbLast(chat, 4);
+  const usage = usageBuf ? (usageBuf.length ? pbFields(usageBuf) : []) : [];
+  if (!usage || (!usageBuf && !model)) return null;
+  let ts = 0;
   for (const [f, w, v] of chat) {
-    if (f === 4 && w === 2) usageBuf = v;
-    else if (f === 19 && w === 2) m19 = safeStr(v) || m19;
-    else if (f === 21 && w === 2) m21 = safeStr(v) || m21;
-    else if (f === 22 && w === 2) m22 = safeStr(v) || m22;
-    else if (f === 9 && w === 2) {
-      const sub9 = pbFields(v);
-      if (sub9) {
-        for (const [sf, sw, sv] of sub9) {
-          if (sf === 4 && sw === 2) {
-            const tsFields = pbFields(sv);
-            if (tsFields) {
-              let sec = 0n, nanos = 0n;
-              for (const [tf, tw, tv] of tsFields) {
-                if (tf === 1 && tw === 0) sec = tv;
-                else if (tf === 2 && tw === 0) nanos = tv;
-              }
-              const ms = Number(sec) * 1000 + Math.floor(Number(nanos) / 1e6);
-              if (ms >= MIN_VALID_TS && ms <= Date.now() + 300000) tsMs = ms;
-            }
-          }
-        }
-      }
-    }
+    const time = f === 9 && w === 2 && v.length && pbFields(pbLast(pbFields(v), 4));
+    if (!time) continue;
+    const ms = Number(pbLast(time, 1, 0) ?? 0n) * 1000 + Math.floor(Number(pbLast(time, 2, 0) ?? 0n) / 1e6);
+    if (ms >= MIN_VALID_TS && ms <= Date.now() + 300000) ts = ms;
   }
-  const model = m19 || m21 || m22 || '';
-  if (!usageBuf) return model ? { model, input: 0, rawInput: 0, cached: 0, output: 0, ts: tsMs, steps, genId, hasUsage: false } : null;
-  const usage = pbFields(usageBuf);
-  if (!usage) return null;
-  let input = 0, output = 0, cacheWrite = 0, cached = 0, thinking = 0;
-  for (const [f, w, v] of usage) {
-    if (w !== 0) continue;
-    if (f === 2) input = safeToken(v);
-    else if (f === 3) output = safeToken(v);
-    else if (f === 4) cacheWrite = safeToken(v);
-    else if (f === 5) cached = safeToken(v);
-    else if (f === 9) thinking = safeToken(v);
+  const steps = [];
+  const addStep = (big) => { const n = Number(big); if (Number.isSafeInteger(n)) steps.push(n); };
+  for (const [f, w, v] of top) {
+    if (f === 2 && w === 0) addStep(v);
+    else if (f === 2 && w === 2) for (let p = 0, r; p < v.length && (r = pbVarint(v, p)); p = r[1]) addStep(r[0]); // Packed.
   }
-  if (!output && thinking > 0) output = thinking;
-  const rawInput = input;
-  input += cacheWrite;
-  const hasUsage = (input > 0 || cached > 0 || output > 0);
-  return { model, input, rawInput, cached, output, ts: tsMs, steps, genId, hasUsage };
+  const token = (field) => safeToken(pbLast(usage, field, 0));
+  const rawInput = token(2), input = rawInput + token(4), cached = token(5), output = token(3) || token(9);
+  return { model, input, rawInput, cached, output, ts, steps, hasUsage: input > 0 || cached > 0 || output > 0 };
+}
+
+function warnNoSqlite() {
+  try {
+    require('node:sqlite');
+  } catch {
+    console.error('Warning: Node.js ' + process.version + ' does not include node:sqlite (needs 22.13+ or Antigravity).');
+  }
 }
 
 function withDb(db, fn, fallback = null) {
   if (!db || !changed(db)) return fallback;
-  const address = changed(db + '-wal') ? db : pathToFileURL(db).href + '?immutable=1';
   let base;
   try {
-    base = new (require('node:sqlite').DatabaseSync)(address, { readOnly: true });
+    base = new (require('node:sqlite').DatabaseSync)(db, { readOnly: true, timeout: 1000 });
+    try { base.exec('PRAGMA busy_timeout = 1000'); } catch {}
     return fn(base);
   } catch {
     return fallback;
@@ -271,73 +257,62 @@ function withDb(db, fn, fallback = null) {
 function readGenRows(db, afterIdx = -1) {
   return withDb(db, (base) => {
     const raw = base.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(afterIdx);
-    const decoded = [];
-    let lastModel = '';
-    if (afterIdx >= 0 && raw.length) {
-      try {
-        const prev = base.prepare('SELECT data FROM gen_metadata WHERE idx <= ? ORDER BY idx DESC LIMIT 3').all(afterIdx);
-        for (const p of prev) {
-          const d = decodeGenMetadata(p.data);
-          if (d && d.model) { lastModel = d.model; break; }
-        }
-      } catch {}
-    }
+    let lastModel = afterIdx >= 0 && raw.length
+      ? base.prepare('SELECT data FROM gen_metadata WHERE idx <= ? ORDER BY idx DESC LIMIT 3').all(afterIdx)
+          .map((p) => decodeGenMetadata(p.data)?.model).find(Boolean) || ''
+      : '';
+    const rows = [];
     for (const r of raw) {
       const d = decodeGenMetadata(r.data);
       if (!d) continue;
       if (d.model) lastModel = d.model;
       else if (lastModel) d.model = lastModel;
-      decoded.push({ idx: Number(r.idx), ...d });
+      rows.push({ idx: Number(r.idx), ...d });
     }
-    return { rows: decoded, lastModel };
+    return { rows, lastModel };
   }, null);
 }
 
-function maxGenIdx(db) {
-  return withDb(db, (base) => {
-    const row = base.prepare('SELECT max(idx) AS m FROM gen_metadata').get();
-    return row && Number.isFinite(Number(row.m)) && row.m !== null ? Number(row.m) : -1;
-  }, -1);
-}
+const maxGenIdx = (db) => withDb(db, (base) => {
+  const m = base.prepare('SELECT max(idx) AS m FROM gen_metadata').get()?.m;
+  return m !== null && Number.isFinite(Number(m)) ? Number(m) : -1;
+}, -1);
 
 // How far the file of a chat was read, and how many requests were counted with and without tokens.
 const chatKey = (id) => String(id || 'none').replace(/[^\w-]/g, '') || 'none';
 const place = (id) => file('chat-' + chatKey(id));
-const counts = (id) => ({
-  end: 0, line: null, step: -1, genIdx: -1, genIds: [], steps: [], stepTs: [], genSigs: [], trSigs: [],
-  sawTokens: false, file: '', since: 0, last: 0, counted: 0, blank: 0, ...parse(read(place(id))),
-});
+const CURSOR = { end: 0, line: null, step: -1, genIdx: -1, stepTs: [], genSigs: [], trSigs: [], sawTokens: false, file: '', since: 0, last: 0, counted: 0, blank: 0 };
+const counts = (id) => ({ ...CURSOR, ...parse(read(place(id))) });
 const SIG_WINDOW_MS = 600000;
 const tokenSig = (inp, cached, out) => `${inp},${cached},${out}`;
 function takeSig(bag, ts, a, b, matchSteps = null) {
-  for (let i = 0; i < bag.length; i++) {
-    const [bt, ba, bb, bSteps] = bag[i];
-    if (Math.abs(ts - bt) > SIG_WINDOW_MS) continue;
-    if (ba !== a && ba !== b && bb !== a && bb !== b) continue;
-    if (matchSteps !== null) {
-      const steps = Array.isArray(bSteps) ? bSteps : [];
-      if (steps.length && !matchSteps.some((s) => steps.includes(s))) continue;
-    }
-    bag.splice(i, 1);
-    return true;
-  }
-  return false;
+  const i = bag.findIndex(([bt, ba, bb, steps]) => Math.abs(ts - bt) <= SIG_WINDOW_MS && [ba, bb].some((s) => s === a || s === b)
+    && !(matchSteps && steps?.length && !matchSteps.some((s) => steps.includes(s))));
+  return i >= 0 && bag.splice(i, 1).length > 0;
 }
-const tokenNums = (row) => (row && typeof row === 'object' ? [row.input_tokens, row.cache_read_tokens, row.output_tokens] : []);
-const hasTokenFields = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
-const hasTokens = (row) => tokenNums(row).some((n) => typeof n === 'number' && Number.isFinite(n) && n > 0);
-const parseRow = (line) => (line.includes('_tokens"') ? parse(line) : null);
-const hashId = (text) => crypto.createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
+const tokenNums = (row) => [row.input_tokens, row.cache_read_tokens, row.output_tokens].filter(Number.isFinite);
+const hasTokenFields = (row) => tokenNums(row).some((n) => n >= 0);
+const hasTokens = (row) => tokenNums(row).some((n) => n > 0);
+const parseRow = (line) => { const row = line.includes('_tokens"') && parse(line); return row && typeof row === 'object' ? row : null; };
+// Records timestamps of non-token steps (TOOL_CALL/TOOL_RESULT) too, without JSON-parsing large tool payloads.
+function noteStep(line, map) {
+  if (!line || !line.includes('"step_index"') || !line.includes('"created_at"')) return;
+  const s = /"step_index"\s*:\s*(\d+)/.exec(line), ts = s && Date.parse(/"created_at"\s*:\s*"([^"]+)"/.exec(line)?.[1]);
+  if (ts) map.set(Number(s[1]), ts);
+}
+const linesOf = (buf) => { const nl = buf.lastIndexOf(0x0a); return nl < 0 ? [] : buf.subarray(0, nl).toString('utf8').split('\n'); };
+// The byte just after the first n lines, found in the raw bytes so that odd UTF-8 can't shift it.
+const afterLine = (buf, n) => { let at = 0; while (n-- > 0) at = buf.indexOf(0x0a, at) + 1; return at; };
+const jsonls = (dir) => list(dir).filter((f) => f.isFile() && f.name.endsWith('.jsonl'));
+const size = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+const realPath = (p) => { try { return p ? (fs.realpathSync.native || fs.realpathSync)(p) : ''; } catch { return p || ''; } };
+const pathKey = (p) => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
+const samePath = (a, b) => Boolean(a && b) && pathKey(a) === pathKey(b);
 
 function fullTranscript(chat) {
-  if (chat) {
-    const dir = path.dirname(chat);
-    const full = path.join(dir, 'transcript_full.jsonl');
-    if (changed(full)) return full;
-    const chunks = path.join(dir, 'chunks', 'transcript_full');
-    if (!changed(chat) && list(chunks).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return chunks;
-  }
-  return chat || '';
+  if (!chat) return '';
+  const dir = path.dirname(chat), full = path.join(dir, 'transcript_full.jsonl'), chunks = path.join(dir, 'chunks', 'transcript_full');
+  return realPath(changed(full) ? full : !changed(chat) && jsonls(chunks).length ? chunks : chat);
 }
 
 function readFileSlice(fullPath, start, len) {
@@ -346,8 +321,9 @@ function readFileSlice(fullPath, start, len) {
   try {
     fd = fs.openSync(fullPath, 'r');
     const buf = Buffer.allocUnsafe(len);
-    const got = fs.readSync(fd, buf, 0, len, start);
-    return got === len ? buf : buf.subarray(0, got);
+    let got = 0;
+    for (let n; got < len && (n = fs.readSync(fd, buf, got, len - got, start + got)); got += n);
+    return buf.subarray(0, got);
   } catch {
     return Buffer.alloc(0);
   } finally {
@@ -355,108 +331,81 @@ function readFileSlice(fullPath, start, len) {
   }
 }
 
-// Reads only [fromByte, min(total, limitByte)) of a transcript file or sorted chunk folder.
+// Reads only [fromByte, min(total, limitByte)) of a transcript file or sorted chunk folder (a file is a folder of one).
 function readTranscriptRange(chat, fromByte = 0, limitByte = Infinity) {
-  if (!chat) return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
+  let files = [];
   try {
     const st = fs.statSync(chat);
-    if (!st.isDirectory()) {
-      const total = st.size;
-      const shrunk = total > 0 && fromByte > total;
-      const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
-      const endByte = Math.min(total, limitByte);
-      const buf = endByte > startByte ? readFileSlice(chat, startByte, endByte - startByte) : Buffer.alloc(0);
-      return { total, startByte, buf, shrunk };
-    }
-    const files = list(chat).filter((f) => f.isFile() && f.name.endsWith('.jsonl')).map((f) => f.name).sort()
-      .map((name) => {
-        const fullPath = path.join(chat, name);
-        try { return { fullPath, size: fs.statSync(fullPath).size }; } catch { return { fullPath, size: 0 }; }
-      });
-    const total = files.reduce((s, f) => s + f.size, 0);
-    const shrunk = total > 0 && fromByte > total;
-    const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
-    const endByte = Math.min(total, limitByte);
-    if (endByte <= startByte) return { total, startByte, buf: Buffer.alloc(0), shrunk };
-    const parts = [];
-    let offset = 0;
-    for (const f of files) {
-      const next = offset + f.size;
-      if (next > startByte && offset < endByte) {
-        const relStart = Math.max(0, startByte - offset);
-        const relEnd = Math.min(f.size, endByte - offset);
-        parts.push(readFileSlice(f.fullPath, relStart, relEnd - relStart));
-      }
-      offset = next;
-    }
-    return { total, startByte, buf: parts.length === 1 ? parts[0] : Buffer.concat(parts), shrunk };
-  } catch {
-    return { total: 0, startByte: 0, buf: Buffer.alloc(0), shrunk: false };
+    files = st.isDirectory()
+      ? jsonls(chat).map((f) => path.join(chat, f.name)).sort().map((p) => ({ p, size: size(p) }))
+      : [{ p: chat, size: st.size }];
+  } catch {}
+  const total = files.reduce((s, f) => s + f.size, 0);
+  const shrunk = total > 0 && fromByte > total;
+  const startByte = shrunk || fromByte < 0 ? 0 : fromByte;
+  const endByte = Math.min(total, limitByte);
+  const parts = [];
+  let offset = 0;
+  for (const f of files) {
+    const from = Math.max(startByte, offset), to = Math.min(endByte, offset + f.size);
+    if (to > from) parts.push(readFileSlice(f.p, from - offset, to - from));
+    offset += f.size;
   }
+  return { total, startByte, buf: parts.length === 1 ? parts[0] : Buffer.concat(parts), shrunk };
 }
 
 function findDbForChat(chatPath, id) {
-  if (chatPath && id) {
-    const norm = path.resolve(chatPath);
-    const marker = path.sep + 'brain' + path.sep + id + path.sep;
-    const idx = norm.lastIndexOf(marker);
-    if (idx > 0) {
-      const candidate = path.join(norm.slice(0, idx), 'conversations', id + '.db');
-      if (changed(candidate)) return candidate;
-    }
+  if (!id) return '';
+  if (chatPath) {
+    const norm = path.resolve(chatPath), idx = pathKey(norm).lastIndexOf(pathKey(path.sep + 'brain' + path.sep + id + path.sep));
+    const candidate = idx > 0 && path.join(norm.slice(0, idx), 'conversations', id + '.db');
+    if (candidate && changed(candidate)) return candidate;
   }
-  if (id) {
-    for (const root of conversationRoots()) {
-      const candidate = path.join(root.dir, 'conversations', id + '.db');
-      if (changed(candidate)) return candidate;
-    }
-  }
-  return '';
+  return conversationRoots().map((root) => path.join(root.dir, 'conversations', id + '.db')).find(changed) || '';
 }
 
 // Saves the numbers of new requests as [time, model, input, cached, output].
 // Reads SQLite gen_metadata protobuf first when available (getting exact served model + billed tokens),
 // and falls back to transcript_full.jsonl (including chunked logs) with strict cross-source dedup.
 function count(event, model, opts = {}) {
-  const key = chatKey(event.conversationId);
+  const id = event.conversationId, key = chatKey(id);
   return withLock('count-' + key + '.lock', 2000, () => {
     const chat = fullTranscript(event.transcriptPath);
-    const db = opts.db || findDbForChat(chat, event.conversationId);
-    const saved = parse(read(place(event.conversationId)));
-    const known = counts(event.conversationId);
+    const db = opts.db || findDbForChat(chat, id);
+    const saved = parse(read(place(id)));
+    const known = { ...CURSOR, ...saved };
     let migrated = false;
     if (!saved || !Number.isInteger(saved.genIdx)) {
-      const seen = load('chats.json');
-      const entry = seen[event.conversationId] || seen[key];
-      if (entry && Number.isInteger(entry.genIdx)) {
-        known.genIdx = entry.genIdx;
-        migrated = true;
-      } else if (saved || entry) {
-        known.genIdx = maxGenIdx(db);
-        migrated = true;
-      }
+      const seen = load('chats.json'), entry = seen[id] || seen[key];
+      if (saved || entry) known.genIdx = Number.isInteger(entry?.genIdx) ? entry.genIdx : maxGenIdx(db);
+      migrated = Boolean(saved || entry);
     }
     const installSince = Number(read(file('since'))) || 0;
     const maxTime = Number(opts.maxTime) || 0;
-    const switched = Boolean(known.file && chat && known.file !== chat);
+    const switched = Boolean(known.file && chat && !samePath(realPath(known.file), chat));
+    // known.step is a monotonic high-water mark across turns; within a single batch, compare against prevStep.
+    const see = (steps) => { for (const s of steps) if (s > known.step) known.step = s; };
+    const stepTimes = new Map(known.stepTs);
+    const note = (row) => {
+      const ts = Date.parse(row.created_at);
+      if (Number.isFinite(row.step_index) && ts) stepTimes.set(row.step_index, ts);
+      if (hasTokenFields(row) && (ts || Date.now()) >= installSince) known.sawTokens = true;
+      return ts;
+    };
 
     let baseLine = Number.isInteger(known.line) ? known.line : 0;
-    let fromByte = switched ? 0 : (Number(known.end) || 0);
+    const fromByte = switched ? 0 : Number(known.end) || 0;
     // One-time bootstrap for legacy cursors that saved byte `end` without `line`/`step`.
     if (!switched && known.line === null && fromByte > 0) {
       const probe = readTranscriptRange(chat, 0, fromByte);
       if (probe.total > 0 && fromByte <= probe.total) {
-        const prefixText = probe.buf.toString('utf8');
-        const prefixLines = prefixText.split('\n');
-        baseLine = prefixLines.length - 1;
+        const prefix = linesOf(probe.buf);
+        baseLine = prefix.length;
         if (known.step < 0) {
-          for (let i = 0; i < baseLine; i++) {
-            const row = parseRow(prefixLines[i]);
-            if (!row) continue;
-            if (hasTokenFields(row) && (Date.parse(row.created_at) || Date.now()) >= installSince) known.sawTokens = true;
+          for (const row of prefix.map(parseRow).filter(Boolean)) {
+            const ts = note(row);
             if (!hasTokens(row)) continue;
-            if (Number.isFinite(row.step_index)) known.step = Math.max(known.step, row.step_index);
-            const ts = Date.parse(row.created_at);
+            see(Number.isFinite(row.step_index) ? [row.step_index] : []);
             if (ts) known.last = Math.max(known.last, ts);
           }
         }
@@ -464,179 +413,102 @@ function count(event, model, opts = {}) {
     }
 
     const tail = readTranscriptRange(chat, fromByte);
-    const shrunk = tail.shrunk;
-    if (switched || shrunk) {
+    const reset = switched || tail.shrunk;
+    if (reset) {
       baseLine = 0;
       known.sawTokens = false;
       if (known.last) known.since = Math.max(known.since, known.last + 1);
     }
-    const lastNl = tail.buf.lastIndexOf(0x0a);
-    const complete = lastNl >= 0 ? tail.buf.subarray(0, lastNl).toString('utf8') : '';
-    const newLines = lastNl >= 0 ? complete.split('\n') : [];
-
-    // Seed step -> created_at map from persisted recent steps + new transcript lines; only read full file on a cache miss.
-    const stepTimeMap = new Map(Array.isArray(known.stepTs) ? known.stepTs : []);
-    for (const line of newLines) {
-      const row = parseRow(line);
-      if (!row) continue;
-      const ts = Date.parse(row.created_at);
-      if (Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
-      if (hasTokenFields(row) && (ts || Date.now()) >= installSince) known.sawTokens = true;
-    }
+    const newLines = linesOf(tail.buf);
+    const newRows = newLines.map((line) => (noteStep(line, stepTimes), parseRow(line)));
+    newRows.forEach((row) => row && note(row));
 
     const gen = db ? readGenRows(db, known.genIdx) : null;
-    if (gen && gen.rows.some((g) => !g.ts && g.steps.some((s) => !stepTimeMap.has(s))) && tail.startByte > 0) {
-      const full = readTranscriptRange(chat, 0, tail.startByte);
-      const nl = full.buf.lastIndexOf(0x0a);
-      if (nl >= 0) {
-        for (const line of full.buf.subarray(0, nl).toString('utf8').split('\n')) {
-          const row = parseRow(line);
-          const ts = row && Date.parse(row.created_at);
-          if (row && Number.isFinite(row.step_index) && ts) stepTimeMap.set(row.step_index, ts);
-        }
-      }
+    const genRows = gen ? gen.rows : [];
+    // Only a gen row without its own time and no known step time needs the older part of the transcript.
+    if (tail.startByte > 0 && genRows.some((g) => !g.ts && g.steps.length && !g.steps.some((s) => stepTimes.has(s)))) {
+      linesOf(readTranscriptRange(chat, 0, tail.startByte).buf).forEach((l) => noteStep(l, stepTimes));
     }
-    const stepModelMap = new Map();
-    if (gen && gen.rows.length) {
-      for (const g of gen.rows) {
-        if (g.model) for (const s of g.steps) stepModelMap.set(s, g.model);
-      }
-    }
-
-    const seenGenIds = new Set(Array.isArray(known.genIds) ? known.genIds : []);
-    const seenSteps = new Set(Array.isArray(known.steps) ? known.steps : []);
-    const genSigs = Array.isArray(known.genSigs) ? known.genSigs.slice() : [];
-    const trSigs = Array.isArray(known.trSigs) ? known.trSigs.slice() : [];
+    const stepModel = new Map(genRows.flatMap((g) => (g.model ? g.steps.map((s) => [s, g.model]) : [])));
+    const specific = (name) => (name && !GENERIC_MODEL.test(name) ? name : '');
+    const genSigs = known.genSigs.slice(), trSigs = known.trSigs.slice();
     const rows = [];
     let genChanged = false;
 
     // 1. Primary source: SQLite gen_metadata protobuf rows (exact served model, retries, subagents, IDE).
-    if (gen && gen.rows.length) {
-      const dbAt = Math.max(changed(db + '-wal'), changed(db)) || Date.now();
-      let newGenIdx = known.genIdx;
-      for (const g of gen.rows) {
-        const stepTs = g.steps.map((s) => stepTimeMap.get(s)).find(Boolean);
-        const ts = g.ts || stepTs || dbAt;
-        if (maxTime && ts > maxTime) break; // Leave fresh active-chat rows for hooks first.
-        newGenIdx = Math.max(newGenIdx, g.idx);
-        genChanged = true;
-        if (!g.hasUsage) continue;
-        if (ts < installSince) {
-          for (const s of g.steps) {
-            seenSteps.add(s);
-            if (s > known.step) known.step = s;
-          }
-          continue;
-        }
-        const gid = g.genId ? hashId(g.genId) : '';
-        if (gid && seenGenIds.has(gid)) continue;
-        const rawSig = tokenSig(g.rawInput, g.cached, g.output);
-        const fullSig = tokenSig(g.input, g.cached, g.output);
-        if (g.steps.length && g.steps.every((s) => seenSteps.has(s) || (known.step >= 0 && s <= known.step))) {
-          takeSig(trSigs, ts, rawSig, fullSig, g.steps);
-          if (gid) seenGenIds.add(gid);
-          continue; // Already counted via transcript before SQLite flushed.
-        }
-        if (takeSig(trSigs, ts, rawSig, fullSig)) {
-          if (gid) seenGenIds.add(gid);
-          for (const s of g.steps) {
-            seenSteps.add(s);
-            if (s > known.step) known.step = s;
-          }
-          continue; // Already counted via transcript (missing or +1 shifted step_index).
-        }
-        const resolved = g.model || (!GENERIC_MODEL.test(model) ? model : '') || gen.lastModel || model;
-        rows.push([ts, resolved, g.input, g.cached, g.output]);
-        genSigs.push([ts, rawSig, fullSig, g.steps]);
-        if (gid) seenGenIds.add(gid);
-        for (const s of g.steps) {
-          seenSteps.add(s);
-          if (s > known.step) known.step = s;
-        }
+    const dbAt = genRows.length ? Math.max(changed(db + '-wal'), changed(db)) || Date.now() : 0;
+    const prevStep = known.step, genSteps = new Set();
+    for (const g of genRows) {
+      const ts = g.ts || g.steps.map((s) => stepTimes.get(s)).find(Boolean) || dbAt;
+      if (maxTime && ts > maxTime) break; // Leave fresh active-chat rows for hooks first.
+      known.genIdx = Math.max(known.genIdx, g.idx);
+      genChanged = true;
+      if (!g.hasUsage) continue;
+      if (ts < installSince) { see(g.steps); continue; }
+      const rawSig = tokenSig(g.rawInput, g.cached, g.output);
+      const fullSig = tokenSig(g.input, g.cached, g.output);
+      if (g.steps.length && g.steps.every((s) => s <= prevStep)) {
+        takeSig(trSigs, ts, rawSig, fullSig, g.steps);
+        continue; // Already counted via transcript before SQLite flushed.
       }
-      known.genIdx = newGenIdx;
+      g.steps.forEach((s) => genSteps.add(s));
+      see(g.steps);
+      if (takeSig(trSigs, ts, rawSig, fullSig)) continue; // Already counted via transcript (missing or +1 shifted step_index).
+      rows.push([ts, g.model || specific(model) || gen.lastModel || model, g.input, g.cached, g.output]);
+      genSigs.push([ts, rawSig, fullSig, g.steps]);
     }
 
     // 2. Fallback / secondary source: newly appended transcript lines, skipping steps covered by gen_metadata.
-    const minTime = Math.max(known.since, installSince);
-    let processedNew = 0;
-    let processedBytes = 0;
-    let deferredFresh = false;
+    const minTime = Math.max(known.since, installSince), trSeen = new Set();
+    let done = newLines.length;
     for (let i = 0; i < newLines.length; i++) {
-      const lineBytes = Buffer.byteLength(newLines[i], 'utf8') + 1;
-      const row = parseRow(newLines[i]);
-      if (!row || !hasTokens(row)) {
-        processedNew = i + 1;
-        processedBytes += lineBytes;
-        continue;
-      }
-      const ts = Date.parse(row.created_at);
-      const effTs = ts || Date.now();
-      if (maxTime && effTs > maxTime) {
-        deferredFresh = true;
-        break; // Stop advancing cursor so hooks or the next scan can process fresh lines.
-      }
-      processedNew = i + 1;
-      processedBytes += lineBytes;
+      const row = newRows[i];
+      if (!row || !hasTokens(row)) continue;
+      const ts = Date.parse(row.created_at), effTs = ts || Date.now();
+      if (maxTime && effTs > maxTime) { done = i; break; }
       const rawIn = Math.max(0, Number(row.input_tokens) || 0);
-      const cacheWrite = Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
-      const fullIn = rawIn + cacheWrite;
+      const fullIn = rawIn + Math.max(0, Number(row.cache_creation_input_tokens || row.cache_write_tokens) || 0);
       const cached = Math.max(0, Number(row.cache_read_tokens) || 0);
       const out = Math.max(0, Number(row.output_tokens) || 0);
-      const trRawSig = tokenSig(rawIn, cached, out);
-      const trFullSig = tokenSig(fullIn, cached, out);
-      if (Number.isFinite(row.step_index)) {
+      const rawSig = tokenSig(rawIn, cached, out), fullSig = tokenSig(fullIn, cached, out);
+      const step = Number.isFinite(row.step_index) ? row.step_index : null;
+      if (step !== null) {
         if (effTs < installSince) continue;
-        if (row.step_index <= known.step || seenSteps.has(row.step_index)) {
-          takeSig(genSigs, effTs, trRawSig, trFullSig, [row.step_index]);
-          continue;
-        }
-        known.step = row.step_index;
-        seenSteps.add(row.step_index);
-      } else {
-        if (ts ? ts < minTime : (switched || shrunk) || Date.now() < minTime) continue;
+        if (step <= prevStep || genSteps.has(step) || trSeen.has(step)) { takeSig(genSigs, effTs, rawSig, fullSig, [step]); continue; }
+        trSeen.add(step);
+      } else if (ts ? ts < minTime : reset || Date.now() < minTime) {
+        continue;
       }
-      if (takeSig(genSigs, effTs, trRawSig, trFullSig)) continue;
+      if (takeSig(genSigs, effTs, rawSig, fullSig)) continue;
+      if (step !== null) see([step]); // Advance only after signature dedup so +1 shifted transcript steps don't mask Turn N+1 gen_metadata.
       const rawModel = String(row.model || '');
-      const enriched = (!rawModel || GENERIC_MODEL.test(rawModel))
-        ? ((Number.isFinite(row.step_index) && stepModelMap.get(row.step_index))
-          || (gen && gen.lastModel) || (!GENERIC_MODEL.test(model) ? model : '') || rawModel || model)
-        : rawModel;
-      rows.push([effTs, enriched, fullIn, cached, out]);
-      trSigs.push([effTs, trRawSig, trFullSig, Number.isFinite(row.step_index) ? [row.step_index] : []]);
+      const resolved = specific(rawModel) || stepModel.get(step) || (gen && gen.lastModel) || specific(model) || rawModel || model;
+      rows.push([effTs, resolved, fullIn, cached, out]);
+      trSigs.push([effTs, rawSig, fullSig, step === null ? [] : [step]]);
     }
     if (tail.total > 0) {
-      known.end = deferredFresh ? (tail.startByte + processedBytes) : (lastNl >= 0 ? tail.startByte + lastNl + 1 : tail.startByte);
-      known.line = baseLine + processedNew;
+      known.end = tail.startByte + afterLine(tail.buf, done);
+      known.line = baseLine + done;
       known.file = chat;
     }
 
     known.counted += rows.length;
-    if (tail.total > 0 && (rows.length || (!switched && !shrunk && saved && saved.sawTokens === undefined && known.counted > 0))) {
-      known.sawTokens = true;
-    }
-    for (const row of rows) if (row[0] > known.last) known.last = row[0];
-    known.genIds = [...seenGenIds].slice(-200);
-    known.steps = [...seenSteps].slice(-200);
-    known.stepTs = [...stepTimeMap].slice(-60);
+    if (tail.total > 0 && (rows.length || (!reset && saved && saved.sawTokens === undefined && known.counted > 0))) known.sawTokens = true;
+    for (const row of rows) known.last = Math.max(known.last, row[0]);
+    known.stepTs = [...stepTimes].slice(-60);
     const sigCutoff = Math.max(Date.now(), known.last) - SIG_WINDOW_MS;
     known.genSigs = genSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
     known.trSigs = trSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
 
     // Without numbers in either source, count the request itself so the bot detects schema changes.
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !(gen && gen.rows.some((r) => r.hasUsage))
-        && !(tail.total > 0 && known.sawTokens)) {
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !genRows.some((r) => r.hasUsage) && !(tail.total > 0 && known.sawTokens)) {
       rows.push([Date.now(), model, 0, 0, 0]);
       known.blank++;
     }
-    if (rows.length) {
-      const queued = withLock('queue.lock', 2000, () => {
-        fs.appendFileSync(file('waiting.txt'), rows.map((row) => JSON.stringify(row) + '\n').join(''));
-        return true;
-      }, false);
-      if (!queued) return -1;
-    }
-    if (tail.total > 0 || rows.length || genChanged || migrated) fs.writeFileSync(place(event.conversationId), JSON.stringify(known));
+    if (rows.length && !withLock('queue.lock', 2000, () => (
+      fs.appendFileSync(file('waiting.txt'), rows.map((r) => JSON.stringify([...r, crypto.randomBytes(4).toString('hex')]) + '\n').join('')), true
+    ), false)) return -1;
+    if (tail.total > 0 || rows.length || genChanged || migrated) save(place(id), JSON.stringify(known));
     return rows.length;
   }, -1);
 }
@@ -655,7 +527,7 @@ function paused(model) {
 const relayBase = RELAY && typeof RELAY.base === 'string' ? RELAY.base.replace(/\/+$/, '') : '';
 const relayToken = RELAY && typeof RELAY.token === 'string' ? RELAY.token : '';
 const relayUrl = (url) => (relayBase && url
-  ? String(url).replace(/^https?:\/\/.*\/([^/?]+(?:\/json(?:\?.*)?)?)$/, (_, tail) => relayBase + '/' + tail)
+  ? String(url).replace(/^https?:\/\/.*\/([^/?]+(?:\/json\?.*)?)$/, (_, tail) => relayBase + '/' + tail)
   : url);
 
 async function ask(url, options = {}, ms) {
@@ -666,13 +538,22 @@ async function ask(url, options = {}, ms) {
   return response.text();
 }
 
-const send = (rows, info = about()) => ask(CONFIG.url, {
-  method: 'POST',
-  body: JSON.stringify({
-    ...parse(info),
-    use: rows.map(([minute, ...rest]) => [Math.max(0, Math.round((Date.now() / 60000 - minute) * 100) / 100), ...rest]),
-  }),
-}, 30000);
+async function send(lines = [], info = about()) {
+  const base = parse(info) || {}, nowMin = Date.now() / 60000, use = [];
+  let body = JSON.stringify({ ...base, use });
+  for (const line of lines) {
+    if (use.length >= ROWS) break;
+    const row = Array.isArray(line) ? line : parse(line);
+    if (!Array.isArray(row) || !Number.isFinite(row[0])) continue;
+    const wire = [Math.max(0, Math.round((nowMin - row[0]) * 100) / 100), ...row.slice(1)];
+    const next = JSON.stringify({ ...base, use: [...use, wire] });
+    if (use.length && Buffer.byteLength(next) > 3600) break;
+    use.push(wire);
+    body = next;
+  }
+  await ask(CONFIG.url, { method: 'POST', body }, 30000);
+  return use.length;
+}
 
 // The messages that wait on the relay, oldest first.
 const receive = async (url, ms, since = '12h') => (await ask(url + '/json?poll=1&since=' + since, {}, ms)).split('\n').map(parse)
@@ -680,7 +561,14 @@ const receive = async (url, ms, since = '12h') => (await ask(url + '/json?poll=1
 
 async function getPause(ms) {
   const last = (await receive(CONFIG.url + '-pause', ms, 'latest')).pop();
-  if (!last || parse(last)) fs.writeFileSync(file('pause.json'), last || '{}'); // The bot repeats a pause as long as it lasts.
+  if (last) {
+    if (parse(last)) save(file('pause.json'), last);
+    return;
+  }
+  // If 12h relay retention expired while the Mac mini slept, keep unexpired local pauses until '{}' or expiry.
+  if (!fs.existsSync(DIR)) return;
+  const nowSec = Date.now() / 1000;
+  save(file('pause.json'), JSON.stringify(Object.fromEntries(Object.entries(load('pause.json')).filter(([, v]) => Number(v?.until) > nowSec))));
 }
 
 // ------------------------------------------------------------ Background scan (every 5 minutes)
@@ -688,50 +576,36 @@ async function getPause(ms) {
 const SYNC_MS = Number(process.env.FAMILY_COUNTER_SYNC_MS ?? (process.env.FAMILY_COUNTER_BATCH_MS ? 0 : 3600000));
 
 function conversationRoots() {
-  const dirs = [];
-  const seen = new Set();
+  const dirs = [], seen = new Set();
   const add = (root, dir) => {
-    let real;
-    try { real = fs.realpathSync(dir); } catch { return; }
-    if (seen.has(real)) return;
-    seen.add(real);
-    dirs.push({ root, dir: real });
+    const real = realPath(dir), key = pathKey(real);
+    if (real && changed(real) && !seen.has(key)) { seen.add(key); dirs.push({ root, dir: real }); }
   };
-  list(GEMINI)
-    .filter((d) => /^antigravity[\w-]*$/.test(d.name) && !/backup/i.test(d.name))
+  list(GEMINI).filter((d) => /^antigravity[\w-]*$/.test(d.name) && !/backup/i.test(d.name))
     .forEach(({ name }) => add(name, path.join(GEMINI, name)));
-  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  const homeCfg = path.join(os.homedir(), '.config'), xdg = process.env.XDG_CONFIG_HOME || homeCfg;
   add('antigravity-config', path.join(xdg, 'antigravity'));
-  if (xdg !== path.join(os.homedir(), '.config')) {
-    add('antigravity-config', path.join(os.homedir(), '.config', 'antigravity'));
-  }
+  if (xdg !== homeCfg) add('antigravity-config', path.join(homeCfg, 'antigravity'));
   return dirs;
 }
 
 function changedPath(p) {
-  if (!p) return 0;
   try {
-    const st = fs.statSync(p);
-    if (!st.isDirectory()) return st.mtimeMs;
-    return list(p).filter((f) => f.isFile() && f.name.endsWith('.jsonl'))
-      .reduce((max, f) => Math.max(max, changed(path.join(p, f.name))), st.mtimeMs);
-  } catch {
-    return 0;
-  }
+    const st = p && fs.statSync(p);
+    return !st ? 0 : st.isDirectory() ? jsonls(p).reduce((m, f) => Math.max(m, changed(path.join(p, f.name))), st.mtimeMs) : st.mtimeMs;
+  } catch { return 0; }
 }
 
 // Every chat on this computer, with its database and with the file that has the tokens.
 function chats(seen = {}, limit = 0) {
-  const seenChats = new Set();
-  const found = [];
+  const seenChats = new Set(), found = [];
   for (const { root, dir } of conversationRoots()) {
     for (const f of list(path.join(dir, 'conversations')).filter((e) => e.name.endsWith('.db'))) {
       const id = f.name.slice(0, -3);
       if (seenChats.has(id)) continue;
       seenChats.add(id);
-      const db = path.join(dir, 'conversations', f.name);
-      const folder = path.join(dir, 'brain', id);
-      const cachedTr = seen[id] && typeof seen[id].tr === 'string' ? fullTranscript(seen[id].tr) : '';
+      const db = path.join(dir, 'conversations', f.name), folder = path.join(dir, 'brain', id);
+      const cachedTr = typeof seen[id]?.tr === 'string' ? fullTranscript(seen[id].tr) : '';
       const tr = (cachedTr && changedPath(cachedTr)) ? cachedTr : transcript(folder);
       found.push({ root, id, db, tr, at: Math.max(changed(db), changed(db + '-wal'), changedPath(tr)), folder });
       if (limit && found.length >= limit) return found;
@@ -747,7 +621,7 @@ function transcript(folder, depth = 0) {
   }
   for (const sub of [path.join('chunks', 'transcript_full'), path.join('chunks', 'transcript')]) {
     const dir = path.join(folder, sub);
-    if (list(dir).some((f) => f.isFile() && f.name.endsWith('.jsonl'))) return dir;
+    if (jsonls(dir).length) return dir;
   }
   if (depth < 4) {
     for (const dir of list(folder).filter((f) => f.isDirectory() && f.name !== 'chunks')) {
@@ -760,45 +634,31 @@ function transcript(folder, depth = 0) {
 
 // How many requests Antigravity itself has written down for a chat. Reads only their number.
 const requests = (db) => withDb(db, (base) => base.prepare('SELECT count(*) AS n FROM gen_metadata').get().n, null);
-
-// What can be wrong, the worst first: work was not counted at all, it was counted without tokens, or
-// Antigravity did not run the counter, so that only the check counted it.
 const PROBLEMS = ['broken', 'tokens', 'missed'];
-
-// The app and the "agy" command have their own folders, and one can work while the other doesn't.
 const state = () => {
   const states = Object.values(load('states.json'));
   return PROBLEMS.find((problem) => states.includes(problem)) || 'ok';
 };
 
 // Compares what Antigravity did in each chat since the last check with what was counted, and counts what was missed.
-// Active chats are scanned incrementally for completed steps older than ACTIVE_GRACE_MS so hook-less IDE sessions report promptly.
 function compare() {
   const seen = load('chats.json'), states = load('states.json');
-  const since = Number(read(file('since'))) || 0;
-  const now = Date.now();
+  const since = Number(read(file('since'))) || 0, now = Date.now();
   let late = 0;
   const allChats = chats(seen);
-  for (const chat of allChats) {
-    if (chat.tr && seen[chat.id] && seen[chat.id].tr !== chat.tr) seen[chat.id].tr = chat.tr;
-  }
+  const liveIds = new Set(allChats.map((c) => c.id)), liveKeys = new Set(allChats.map((c) => chatKey(c.id)));
+  allChats.forEach((c) => { if (c.tr && seen[c.id] && seen[c.id].tr !== c.tr) seen[c.id].tr = c.tr; });
   allChats.filter((chat) => chat.at > since && chat.at !== (seen[chat.id] || {}).at)
     .sort((a, b) => a.at - b.at)
     .forEach(({ root, id, db, tr, at }) => {
       const idle = now - at > IDLE_MS;
       const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id], ...(tr ? { tr } : {}) };
       const { counted, blank } = counts(id);
-      const missed = count(
-        { conversationId: id, transcriptPath: tr },
-        'gemini',
-        { db, maxTime: idle ? 0 : now - ACTIVE_GRACE_MS },
-      );
+      const missed = count({ conversationId: id, transcriptPath: tr }, 'gemini', { db, maxTime: idle ? 0 : now - ACTIVE_GRACE_MS });
       if (missed < 0) return;
       late += missed;
       if (!idle) {
-        if (missed > 0) {
-          seen[id] = { ...before, counted: before.counted + missed, late: before.late + missed };
-        }
+        if (missed > 0) seen[id] = { ...before, counted: before.counted + missed, late: before.late + missed };
         return;
       }
       const work = {
@@ -807,41 +667,44 @@ function compare() {
       };
       const result = work.counted > 0 ? 'ok' : work.late >= ENOUGH ? 'missed' : work.blank >= ENOUGH ? 'tokens'
         : work.made - work.late - work.blank >= ENOUGH ? 'broken' : null;
-      // Without enough work to judge, the next check looks at all of it again.
       seen[id] = result ? { ...before, at, made: before.made + work.made, counted: counted + missed, blank, late: 0 }
         : { ...before, at, counted: before.counted + missed, late: work.late };
-      if (result) states[root] = result; // The newest chat decides.
+      if (result) states[root] = result;
     });
-  fs.writeFileSync(file('chats.json'), JSON.stringify(seen));
-  fs.writeFileSync(file('states.json'), JSON.stringify(states));
+  const staleCutoff = now - MAX_QUEUE_AGE_MS;
+  for (const id of Object.keys(seen)) if (!liveIds.has(id) && (seen[id]?.at || 0) < staleCutoff) delete seen[id];
+  for (const e of list(DIR)) {
+    if (e.isFile() && e.name.startsWith('chat-') && !liveKeys.has(e.name.slice(5)) && changed(file(e.name)) < staleCutoff) rm(file(e.name));
+  }
+  save(file('chats.json'), JSON.stringify(seen));
+  save(file('states.json'), JSON.stringify(states));
   return late;
 }
 
+const pending = () => read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt'))
+  || read(file('reported')) !== about();
+
 async function check() {
-  const lock = file('check.lock');
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  try { if (Date.now() - fs.statSync(lock).mtimeMs > 180000) fs.unlinkSync(lock); } catch {}
-  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; }
-  let needSend = false, fast = false, handoff = false;
+  const lock = file('check.lock'), token = tryLock(lock, 180000);
+  if (!token) return;
+  let needSend = false, fast = false;
   try {
-    fs.writeFileSync(file('checked'), '');
-    const dueSync = !SYNC_MS || (Date.now() - changed(file('synced')) >= SYNC_MS);
-    if (dueSync) {
+    touch('checked');
+    if (!SYNC_MS || Date.now() - changed(file('synced')) >= SYNC_MS) {
       if (await update().catch(() => {})) {
-        try { fs.rmSync(lock, { force: true }); } catch {}
-        handoff = true;
+        unlock(lock, token);
         background('updated');
         return; // First, because an update can repair whatever is wrong below.
       }
       await getPause(30000).catch(() => {});
-      fs.writeFileSync(file('synced'), '');
+      if (read(lock) !== token) return; // Woke from sleep or counter was removed mid-poll.
+      touch('synced');
     }
     const late = compare();
     fast = late > 0;
-    needSend = Boolean(late || read(file('waiting.txt')) || read(file('sending.txt'))
-      || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
+    needSend = Boolean(late || pending());
   } finally {
-    if (!handoff) try { fs.rmSync(lock, { force: true }); } catch {}
+    unlock(lock, token);
   }
   if (needSend) await sendWaiting(fast);
 }
@@ -852,14 +715,10 @@ function computerId() {
   const saved = read(file('computer')).trim();
   if (/^[0-9a-f]{8}$/i.test(saved)) return (computer = saved);
   computer = crypto.randomBytes(4).toString('hex');
-  try {
-    fs.mkdirSync(DIR, { recursive: true });
-    fs.writeFileSync(file('computer'), computer);
-  } catch {}
+  try { save(file('computer'), computer); } catch {}
   return computer;
 }
 
-// What the owner of the plan should know about this counter.
 const about = () => JSON.stringify({ computer: computerId(), system: SYSTEM, version: CONFIG.version, state: state() });
 
 // ------------------------------------------------------------ Updates
@@ -874,7 +733,7 @@ async function update() {
   const next = file('next.js');
   for (const version of Object.keys(found).map(Number).sort((a, b) => b - a)) {
     if (found[version].includes('')) continue;
-    if (read(file('failed')) === String(version) && Date.now() - changed(file('failed')) < RETRY_MS) return;
+    if (read(file('failed')) === String(version) && Date.now() - changed(file('failed')) < 3600000) return;
     let release = null;
     try {
       release = parse(zlib.gunzipSync(Buffer.from(found[version].join(''), 'base64'), { maxOutputLength: 1e6 }).toString());
@@ -882,46 +741,49 @@ async function update() {
     if (!release || typeof release.program !== 'string' || typeof release.signature !== 'string' || !signed(version, release)) continue;
     const config = 'const CONFIG = ' + JSON.stringify({ ...CONFIG, version }) + ';';
     fs.writeFileSync(next, release.program.replace('const CONFIG = {};', () => config));
-    if (works(next)) {
-      fs.copyFileSync(__filename, file('previous.js'));
-      fs.renameSync(next, __filename);
+    let ok = false;
+    try { ok = works(next); } catch {}
+    if (ok) {
+      retryFs(() => fs.copyFileSync(__filename, file('previous.js')));
+      retryFs(() => fs.renameSync(next, __filename));
       return true;
     }
-    fs.writeFileSync(file('failed'), String(version));
-    fs.rmSync(next, { force: true });
+    save(file('failed'), String(version));
+    rm(next);
     return;
   }
 }
 
 // The new version starts its work here. It can change how it runs, which may stop the check that installed it.
 async function updated() {
-  fs.rmSync(file('states.json'), { force: true }); // It may have repaired the problem.
-  fs.rmSync(file('synced'), { force: true });
-  register();
+  [file('states.json'), file('synced')].forEach((f) => rm(f));
+  const reload = register(true);
   await check();
+  if (reload) detach('sh', reload);
 }
 
 const signed = (version, { program, signature }) => {
-  try {
-    return crypto.verify('sha256', Buffer.from(version + '\n' + program), CONFIG.key, Buffer.from(signature, 'base64'));
-  } catch {
-    return false;
-  }
+  try { return crypto.verify('sha256', Buffer.from(version + '\n' + program), CONFIG.key, Buffer.from(signature, 'base64')); }
+  catch { return false; }
 };
 
 // Tries a new version before it replaces this one: a made-up request in an empty home folder, and the connection.
 function works(program) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'family-counter-'));
-  const run = (task, env, text) => spawnSync(process.execPath, [program, task],
-    { env: { ...process.env, ...env }, input: text, timeout: 60000, encoding: 'utf8', windowsHide: true }).stdout;
+  const hookEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(home|userprofile)$/i.test(k))),
+    HOME: home, USERPROFILE: home,
+  };
+  const run = (task, env, text = '') => spawnSync(process.execPath, [program, task],
+    { env, input: text, timeout: 60000, encoding: 'utf8', windowsHide: true }).stdout;
   try {
     fs.mkdirSync(path.join(home, '.family-counter'));
     fs.writeFileSync(path.join(home, '.family-counter', 'checked'), '');
     fs.writeFileSync(path.join(home, '.family-counter', 'pause.json'), '{}');
     const event = JSON.stringify({ hookEventName: 'PreInvocation', modelName: 'gemini', invocationNum: 0 });
-    return run('hook', { HOME: home, USERPROFILE: home }, event) === '{}' && /^works/.test(run('test', {}, ''));
+    return run('hook', hookEnv, event) === '{}' && /^works/.test(run('test', process.env));
   } finally {
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rm(home, { recursive: true });
   }
 }
 
@@ -934,40 +796,37 @@ async function test() {
 
 // ------------------------------------------------------------ Sending
 
-// Adds up the waiting requests of each minute and model as [minute, model, requests, input, cached, output, number].
-// The bot knows a row by its random number if it gets it twice.
+// Adds up the waiting requests of each minute and model as [minute, model, requests, input, cached, output, id].
+// Deterministic per-bucket IDs ensure a crash or Windows EBUSY before deleting moving.txt never double-counts rows.
 function addUp() {
   const drain = () => {
-    const sums = {};
-    read(file('moving.txt')).split('\n').map(parse)
-      .filter((r) => Array.isArray(r) && Number.isFinite(r[0]) && typeof r[1] === 'string')
-      .forEach(([time, model, ...tokens]) => {
-        const bucket = Math.floor(time / 60000), exact = Math.round(time / 600) / 100, name = model.slice(0, 40);
-        const sum = (sums[bucket + '\n' + name] = sums[bucket + '\n' + name]
-          || [exact, name, 0, 0, 0, 0, crypto.randomBytes(4).toString('hex')]);
-        sum[0] = Math.min(sum[0], exact);
-        sum[2]++;
-        tokens.slice(0, 3).forEach((number, i) => { sum[i + 3] += Number(number) || 0; });
-      });
-    const out = Object.values(sums);
-    if (out.length) fs.appendFileSync(file('sending.txt'), out.map((sum) => JSON.stringify(sum) + '\n').join(''));
-    fs.rmSync(file('moving.txt'), { force: true });
-    return out.length;
+    const sums = {}, seen = new Set(read(file('sending.txt')).split('\n').map((l) => parse(l)?.[6]).filter(Boolean));
+    for (const line of read(file('moving.txt')).split('\n')) {
+      const r = parse(line);
+      if (!Array.isArray(r) || !Number.isFinite(r[0]) || typeof r[1] !== 'string') continue;
+      const exact = Math.round(r[0] / 600) / 100, name = r[1].slice(0, 40), key = Math.floor(r[0] / 60000) + '\n' + name;
+      const b = (sums[key] = sums[key] || { row: [exact, name, 0, 0, 0, 0, ''], raw: [] });
+      b.raw.push(line);
+      b.row[0] = Math.min(b.row[0], exact);
+      b.row[2]++;
+      for (let i = 0; i < 3; i++) b.row[i + 3] += Number(r[i + 2]) || 0;
+    }
+    const out = Object.values(sums).filter(({ row, raw }) => (
+      !seen.has((row[6] = crypto.createHash('sha256').update(raw.join('\n')).digest('hex').slice(0, 8)))
+    ));
+    if (out.length) fs.appendFileSync(file('sending.txt'), out.map(({ row }) => JSON.stringify(row) + '\n').join(''));
+    rm(file('moving.txt'));
   };
-  if (fs.existsSync(file('moving.txt')) && drain()) return;
-  const moved = withLock('queue.lock', 2000, () => {
+  if (fs.existsSync(file('moving.txt')) && (drain(), fs.existsSync(file('moving.txt')))) return;
+  if (withLock('queue.lock', 2000, () => {
     if (!read(file('waiting.txt'))) return false;
-    try { fs.renameSync(file('waiting.txt'), file('moving.txt')); return true; } catch { return false; }
-  }, false);
-  if (moved) drain();
+    try { retryFs(() => fs.renameSync(file('waiting.txt'), file('moving.txt'))); return true; } catch { return false; }
+  }, false)) drain();
 }
 
 async function waitDelay(targetMs, flushMs) {
-  const start = Date.now();
-  while (true) {
-    const fast = fs.existsSync(file('flush'));
-    const limit = fast ? Math.min(targetMs, flushMs) : targetMs;
-    const left = start + limit - Date.now();
+  for (const start = Date.now(); ;) {
+    const left = start + (fs.existsSync(file('flush')) ? Math.min(targetMs, flushMs) : targetMs) - Date.now();
     if (left <= 0) return;
     await wait(Math.min(left, 1000));
   }
@@ -976,65 +835,55 @@ async function waitDelay(targetMs, flushMs) {
 // Waits briefly to coalesce rapid bursts, then sends all waiting use in one go (fast ~15s debounce on Stop/check).
 async function sendWaiting(fast = false) {
   const lock = file('send.lock');
-  try { fs.mkdirSync(DIR, { recursive: true }); } catch {}
-  if (fast) {
-    try { fs.writeFileSync(file('flush'), ''); } catch {}
-  }
-  try { if (Date.now() - fs.statSync(lock).mtimeMs > SLOW_MS + 90000) fs.unlinkSync(lock); } catch {}
-  try { fs.closeSync(fs.openSync(lock, 'wx')); } catch { return; } // Another one is already waiting (and will observe flush).
+  if (fast) touch('flush');
+  const token = tryLock(lock, SLOW_MS + 90000);
+  if (!token) return; // Another one is already waiting (and will observe flush).
+  const ownRelay = Boolean(relayBase && relayToken);
+  const dailyCap = ownRelay ? 2000 : 180, fastCap = ownRelay ? 2000 : 220;
   try {
     do {
       const today = new Date().toISOString().slice(0, 10);
       const [day, sent] = read(file('sent')).split(' ');
       const already = day === today ? Number(sent) || 0 : 0;
       await getPause(30000).catch(() => {});
-      const dailyCap = relayBase ? 2000 : 180;
-      const fastCap = relayBase ? 2000 : 220;
-      const delay = already < dailyCap ? BATCH_MS : SLOW_MS;
-      const fastDelay = already < fastCap ? FLUSH_MS : SLOW_MS;
-      await waitDelay(delay, fastDelay);
-      try { fs.rmSync(file('flush'), { force: true }); } catch {}
-      fs.utimesSync(lock, new Date(), new Date());
+      await waitDelay(already < dailyCap ? BATCH_MS : SLOW_MS, already < fastCap ? FLUSH_MS : SLOW_MS);
+      if (read(lock) !== token) return; // Another sender took over while the laptop was asleep.
+      rm(file('flush'));
+      try { fs.utimesSync(lock, new Date(), new Date()); } catch { return; }
       addUp();
-      const rows = read(file('sending.txt')).split('\n').filter((line) => {
-        const r = parse(line);
-        return Array.isArray(r) && Number.isFinite(r[0]);
-      });
-      if (!rows.length && read(file('sending.txt'))) try { fs.writeFileSync(file('sending.txt'), ''); } catch {}
+      const minMinute = (Date.now() - MAX_QUEUE_AGE_MS) / 60000;
+      const rawNonEmpty = read(file('sending.txt')).split('\n').filter(Boolean);
+      const rows = rawNonEmpty.filter((l) => { const r = parse(l); return Array.isArray(r) && r[0] >= minMinute; }).slice(-5000);
+      if (rows.length !== rawNonEmpty.length) try { save(file('sending.txt'), rows.map((r) => r + '\n').join('')); } catch {}
       const now = about();
       if (!rows.length && read(file('reported')) === now) return;
-      await send(rows.slice(0, ROWS).map(parse), now);
-      fs.writeFileSync(file('reported'), now);
-      fs.writeFileSync(file('sending.txt'), rows.slice(ROWS).map((row) => row + '\n').join(''));
-      fs.writeFileSync(file('sent'), today + ' ' + (already + 1));
-    } while (read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt')) || read(file('reported')) !== about());
+      const sentCount = await send(rows, now);
+      save(file('reported'), now);
+      save(file('sending.txt'), rows.slice(sentCount).map((r) => r + '\n').join(''));
+      save(file('sent'), today + ' ' + (already + 1));
+    } while (pending());
   } catch {
     // Not sent. The numbers stay in sending.txt and go with the next request.
   } finally {
-    try { fs.rmSync(lock, { force: true }); } catch {}
+    unlock(lock, token);
   }
 }
 
 // ------------------------------------------------------------ Setup
 
 function readHooks() {
-  const text = read(HOOKS).trim();
-  const hooks = text ? parse(text) : {};
+  const text = read(HOOKS).trim(), hooks = text ? parse(text) : {};
   if (hooks) return hooks;
   console.error('Nothing was changed. Fix the JSON in ' + HOOKS + ' and try again.');
   process.exit(1);
 }
 
-// Files that Antigravity or the computer may be using are written only when they change.
-function write(f, text) {
-  if (read(f) === text) return false;
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(f, text);
-  return true;
-}
+const DARWIN_RELOAD = 'trap "" TERM; launchctl bootout "gui/$(id -u)/$1"; '
+  + 'for i in 1 2 3 4 5 6 7 8 9 10; do if launchctl bootstrap "gui/$(id -u)" "$2"; then : > "$3"; exit 0; fi; '
+  + '[ "$i" = 10 ] || sleep 0.4; done; rm -f "$3"; exit 1';
 
 // Makes Antigravity run the counter, and the computer the 5-minute background check.
-function register() {
+function register(deferReload = false) {
   const hooks = readHooks();
   const run = [{ type: 'command', command: command(), timeout: 15 }];
   hooks['family-counter'] = Object.fromEntries(EVENTS.map((event) => [event, run]));
@@ -1042,13 +891,18 @@ function register() {
   const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
   if (process.platform === 'darwin') {
     const xml = (text) => '<string>' + escape(text) + '</string>';
-    if (write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
+    const plistText = '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
       + '\n<key>ProgramArguments</key><array>' + [node(), COUNTER, 'check'].map(xml).join('') + '</array>\n'
       + '<key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key>' + xml('1') + '</dict>\n'
-      + '<key>StartInterval</key><integer>300</integer>\n</dict></plist>\n')) {
-      stopTask();
-      // The old one can take a moment to stop.
-      spawnSync('sh', ['-c', 'for i in 1 2 3 4 5; do launchctl bootstrap gui/$(id -u) "$0" && break; sleep 1; done', PLIST]);
+      + '<key>StartInterval</key><integer>300</integer>\n<key>AbandonProcessGroup</key><true/>\n</dict></plist>\n';
+    const loaded = file('plist-loaded'), args = ['-c', DARWIN_RELOAD, '_', TASK, PLIST, loaded];
+    if (write(PLIST, plistText) || !fs.existsSync(loaded)) {
+      if (deferReload) return args;
+      const res = spawnSync('sh', args);
+      if (res.status !== 0) {
+        console.error('Warning: macOS launchctl could not load the 5-minute background check (status '
+          + res.status + '). Re-run setup from a logged-in Mac Terminal session.');
+      }
     }
   } else if (process.platform === 'win32') {
     // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
@@ -1062,9 +916,11 @@ function register() {
     if (read(file('task')) !== task) {
       fs.writeFileSync(file('task.xml'), '\ufeff' + task, 'utf16le');
       const made = spawnSync('schtasks', ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
-      if (made.status === 0) fs.writeFileSync(file('task'), task);
+      if (made.status === 0) save(file('task'), task);
+      else console.error('Warning: Windows Task Scheduler could not register the 5-minute background check (status ' + made.status + ').');
     }
   }
+  return null;
 }
 
 function stopTask() {
@@ -1072,52 +928,65 @@ function stopTask() {
   if (process.platform === 'win32') spawnSync('schtasks', ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
 }
 
+function cmdPath(target) {
+  const norm = String(target).replace(/\//g, '\\'), lower = norm.toLowerCase();
+  for (const name of ['LOCALAPPDATA', 'APPDATA', 'USERPROFILE']) {
+    const base = (process.env[name] || '').replace(/\//g, '\\').replace(/\\+$/, '');
+    if (base && lower.startsWith(base.toLowerCase() + '\\')) return '%' + name + '%' + norm.slice(base.length).replace(/%/g, '%%');
+  }
+  return norm.replace(/%/g, '%%');
+}
+
 // Antigravity runs this. It has its own Node.js inside, so nobody has to install that.
 function command() {
   const inside = process.versions.electron || process.env.ELECTRON_RUN_AS_NODE;
   if (process.platform === 'win32') {
-    const run = file('run.cmd'), apps = process.env.LOCALAPPDATA;
-    // This file can't hold the letters of every user name.
-    const program = apps && process.execPath.toLowerCase().startsWith(apps.toLowerCase())
-      ? '%LOCALAPPDATA%' + process.execPath.slice(apps.length) : process.execPath;
-    write(run, '@echo off\r\n' + (inside ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : '')
-      + '"' + program + '" "%~dp0family-counter.js" %*\r\n');
-    return (run.includes(' ') ? '"' + run + '"' : run) + ' hook';
+    const run = file('run.cmd');
+    // cmd.exe reads batch files in OEM codepage, so substitute env vars for user profile paths and escape '%'.
+    write(run, '@echo off\r\nsetlocal\r\n' + (inside ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : '')
+      + '"' + cmdPath(process.execPath) + '" "%~dp0family-counter.js" %*\r\n');
+    return '"' + run + '" hook';
   }
+  const run = file('run'), shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  write(run, '#!/bin/sh\n' + (inside ? 'export ELECTRON_RUN_AS_NODE=1\n' : '')
+    + 'exec ' + shQuote(node()) + ' "$(dirname "$0")/family-counter.js" "$@"\n');
+  try { fs.chmodSync(run, 0o700); } catch {}
   return (inside ? 'ELECTRON_RUN_AS_NODE=1 ' : '') + '"' + node() + '" "' + COUNTER + '" hook';
 }
 
 // The program that runs this. A link like /opt/homebrew/bin/node stays the same when Node.js is updated, and the real place may not.
 function node() {
-  const real = (f) => { try { return fs.realpathSync(f); } catch { return ''; } };
-  const target = real(process.execPath);
+  const target = changed(process.execPath) && realPath(process.execPath);
   return (target && [...(process.env.PATH || '').split(path.delimiter), '/opt/homebrew/bin', '/usr/local/bin']
-    .map((dir) => path.join(dir, 'node')).find((link) => real(link) === target)) || process.execPath;
+    .map((dir) => path.join(dir, 'node')).find((link) => changed(link) && realPath(link) === target)) || process.execPath;
 }
 
 async function setUp() {
   if (!CONFIG.url) return console.error('Use the file that the family bot sent you.');
+  warnNoSqlite();
   const hooks = readHooks();
   fs.mkdirSync(DIR, { recursive: true });
-  fs.chmodSync(DIR, 0o700); // The counter holds this person's code.
+  try { fs.chmodSync(DIR, 0o700); } catch {} // The counter holds this person's code.
   computerId();
   try {
-    await send([]);
+    await send();
   } catch (err) {
     console.error('The counter is not set up, because it could not connect: ' + err.message);
     process.exitCode = 1;
     return;
   }
   if (fs.existsSync(HOOKS) && !hooks['family-counter']) fs.copyFileSync(HOOKS, HOOKS + '.backup');
-  if (path.resolve(__filename) !== path.resolve(COUNTER)) fs.copyFileSync(__filename, COUNTER);
+  const fromCopy = !samePath(path.resolve(__filename), path.resolve(COUNTER));
+  if (fromCopy) retryFs(() => fs.copyFileSync(__filename, COUNTER));
   // Only work from now on counts.
-  fs.writeFileSync(file('since'), String(Date.now()));
-  fs.writeFileSync(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, tr, at }) =>
+  save(file('since'), String(Date.now()));
+  save(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, tr, at }) =>
     [id, { at, made: requests(db) || 0, genIdx: maxGenIdx(db), counted: counts(id).counted, blank: counts(id).blank, ...(tr ? { tr } : {}) }]))));
-  fs.writeFileSync(file('checked'), '');
-  [file('states.json'), file('task'), file('synced'), PLIST].forEach((f) => fs.rmSync(f, { force: true })); // Makes the check again.
+  touch('checked');
+  [file('states.json'), file('task'), file('synced'), file('plist-loaded'), PLIST].forEach((f) => rm(f));
   register();
   console.log('Done. Restart Antigravity, and the family bot shows your share from now on.');
+  if (fromCopy) console.log('You can now delete the downloaded copy at ' + __filename + ' (it contains your private counter token).');
 }
 
 function remove() {
@@ -1125,8 +994,16 @@ function remove() {
   delete hooks['family-counter'];
   if (Object.keys(hooks).length) write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
   stopTask();
-  [Object.keys(hooks).length ? '' : HOOKS, HOOKS + '.backup', PLIST].filter(Boolean).forEach((f) => fs.rmSync(f, { force: true }));
-  fs.rmSync(DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  [Object.keys(hooks).length ? '' : HOOKS, HOOKS + '.backup', PLIST].filter(Boolean).forEach((f) => rm(f));
+  try {
+    fs.rmSync(DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    if (process.platform === 'win32') {
+      // When invoked via %USERPROFILE%\.family-counter\run.cmd remove, cmd.exe holds run.cmd open until exit.
+      detach('cmd.exe', ['/d', '/s', '/c', '"ping -n 3 127.0.0.1 >nul & rd /s /q "%FC_DIR%""'],
+        { cwd: os.tmpdir(), windowsVerbatimArguments: true, env: { ...process.env, FC_DIR: DIR } });
+    }
+  }
   console.log('Removed. Restart Antigravity.');
 }
 

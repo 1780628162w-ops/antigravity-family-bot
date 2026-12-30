@@ -10,5 +10,4 @@ coverage/
 *.d.ts
 *.tsbuildinfo
 deploy.sh
-smoke.py
 firestore.rules
